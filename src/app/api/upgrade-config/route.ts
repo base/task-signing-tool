@@ -1,17 +1,16 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { defaultTaskCatalog, TaskCatalogError } from '@/lib/task-catalog';
+import {
+  defaultTaskCatalog,
+  TaskCatalogError,
+  TASK_CATALOG_ERROR_STATUS,
+} from '@/lib/task-catalog';
 
 function errorResponse(error: unknown) {
   if (error instanceof TaskCatalogError) {
-    const status = {
-      'invalid-id': 400,
-      'outside-root': 403,
-      'not-found': 404,
-      'invalid-profile': 500,
-    }[error.kind];
-    if (status !== 500) {
-      return NextResponse.json({ error: error.message }, { status });
-    }
+    return NextResponse.json(
+      { error: error.message },
+      { status: TASK_CATALOG_ERROR_STATUS[error.kind] }
+    );
   }
   console.error('Error fetching upgrade config:', error);
   return NextResponse.json({ error: 'Failed to fetch upgrade configuration' }, { status: 500 });

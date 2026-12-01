@@ -139,7 +139,8 @@ export function createTaskCatalog(root: string) {
     listProfiles: (taskId: string, network: string) => {
       const { taskOriginDir } = checkedTaskDirs(taskId, network);
       const validationsDir = path.join(taskOriginDir, 'validations');
-      assertContainedPath(root, resolveExistingAncestor(root), validationsDir);
+      const realRoot = resolveExistingAncestor(root);
+      assertContainedPath(root, realRoot, validationsDir);
       let entries: fs.Dirent[];
       try {
         entries = fs.readdirSync(validationsDir, { withFileTypes: true });
@@ -153,7 +154,18 @@ export function createTaskCatalog(root: string) {
         throw error;
       }
       return entries
-        .filter(entry => entry.isFile() && entry.name.endsWith('.json'))
+        .filter(entry => {
+          if (!entry.name.endsWith('.json')) return false;
+          if (entry.isFile()) return true;
+          if (!entry.isSymbolicLink()) return false;
+          const profilePath = path.join(validationsDir, entry.name);
+          if (!isListingPathInsideRoot(root, realRoot, profilePath)) return false;
+          try {
+            return fs.statSync(profilePath).isFile();
+          } catch {
+            return false;
+          }
+        })
         .map(entry => entry.name.slice(0, -5))
         .sort()
         .map(name => ({

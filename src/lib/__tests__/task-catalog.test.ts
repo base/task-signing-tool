@@ -215,6 +215,47 @@ describe('taskDirs', () => {
 });
 
 describe('listProfiles', () => {
+  it('lists an in-root symlinked Validation profile alongside a regular file', async () => {
+    const validations = path.join(tempDir, 'active/evm/tasks/task/config/mainnet/validations');
+    await fs.mkdir(validations, { recursive: true });
+    await fs.writeFile(path.join(validations, 'regular.json'), '{}');
+    const shared = path.join(tempDir, 'shared.json');
+    await fs.writeFile(shared, '{}');
+    await fs.symlink(path.relative(validations, shared), path.join(validations, 'signer.json'));
+
+    expect(createTaskCatalog(tempDir).listProfiles('task', 'mainnet')).toEqual([
+      { name: 'regular', displayName: 'Regular' },
+      { name: 'signer', displayName: 'Signer' },
+    ]);
+  });
+
+  it.each(['escaping', 'broken', 'directory'])(
+    'omits %s profile symlinks without dropping other profiles',
+    async kind => {
+      const root = path.join(tempDir, 'root');
+      const validations = path.join(root, 'active/evm/tasks/task/config/mainnet/validations');
+      await fs.mkdir(validations, { recursive: true });
+      await fs.writeFile(path.join(validations, 'regular.json'), '{}');
+      const shared = path.join(root, 'shared.json');
+      await fs.writeFile(shared, '{}');
+      await fs.symlink(path.relative(validations, shared), path.join(validations, 'signer.json'));
+
+      const target =
+        kind === 'escaping' ? path.join(tempDir, 'outside.json') : path.join(root, kind);
+      if (kind === 'directory') {
+        await fs.mkdir(target);
+      } else if (kind === 'escaping') {
+        await fs.writeFile(target, '{}');
+      }
+      await fs.symlink(target, path.join(validations, 'bad-profile.json'));
+
+      expect(createTaskCatalog(root).listProfiles('task', 'mainnet')).toEqual([
+        { name: 'regular', displayName: 'Regular' },
+        { name: 'signer', displayName: 'Signer' },
+      ]);
+    }
+  );
+
   it('propagates other filesystem errors unchanged', async () => {
     const validations = path.join(
       tempDir,
