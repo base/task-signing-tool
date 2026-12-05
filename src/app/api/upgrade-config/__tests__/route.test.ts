@@ -23,13 +23,18 @@ function createRequest(params: Record<string, string>): NextRequest {
   return new NextRequest(url);
 }
 
-function validationsDir(): string {
+const ACTIVE_TASK_ID = '2025-06-04-task';
+
+function validationsDir(
+  lifecycle: 'active' | 'standby' = 'active',
+  taskId = ACTIVE_TASK_ID
+): string {
   return path.join(
     fixtureRoot,
-    'active',
+    lifecycle,
     'evm',
     'tasks',
-    'task',
+    taskId,
     'config',
     'mainnet',
     'validations'
@@ -48,7 +53,7 @@ describe('GET /api/upgrade-config', () => {
   });
 
   it.each(['network', 'upgradeId'])('returns 400 when required %s is missing', async missing => {
-    const params: Record<string, string> = { network: 'mainnet', upgradeId: 'task' };
+    const params: Record<string, string> = { network: 'mainnet', upgradeId: ACTIVE_TASK_ID };
     delete params[missing];
 
     const res = await GET(createRequest(params));
@@ -64,17 +69,17 @@ describe('GET /api/upgrade-config', () => {
     await fs.mkdir(path.dirname(validations), { recursive: true });
     await fs.writeFile(validations, 'not a directory');
 
-    const res = await GET(createRequest({ network: 'mainnet', upgradeId: 'task' }));
+    const res = await GET(createRequest({ network: 'mainnet', upgradeId: ACTIVE_TASK_ID }));
 
     expect(res.status).toBe(500);
     expect(await res.json()).toEqual({ error: 'Failed to fetch upgrade configuration' });
   });
 
   it.each([
-    { params: { network: '../network', upgradeId: 'task' }, status: 400 },
+    { params: { network: '../network', upgradeId: ACTIVE_TASK_ID }, status: 400 },
     { params: { network: 'mainnet', upgradeId: '../task' }, status: 400 },
-    { params: { network: 'mainnet', upgradeId: 'task' }, status: 403 },
-    { params: { network: 'mainnet', upgradeId: 'missing' }, status: 404 },
+    { params: { network: 'mainnet', upgradeId: ACTIVE_TASK_ID }, status: 403 },
+    { params: { network: 'mainnet', upgradeId: '2025-06-04-missing' }, status: 404 },
   ])('maps catalog errors to $status for $params', async ({ params, status }) => {
     if (status === 403) {
       const outside = path.join(tempDir, 'outside');
@@ -97,11 +102,29 @@ describe('GET /api/upgrade-config', () => {
       '{"ledgerId": 42, "name": "ignored", "displayName": "Ignored"}'
     );
 
-    const res = await GET(createRequest({ network: 'mainnet', upgradeId: 'task' }));
+    const res = await GET(createRequest({ network: 'mainnet', upgradeId: ACTIVE_TASK_ID }));
 
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({
       configOptions: [{ name: 'signer-role', displayName: 'Signer Role' }],
+    });
+  });
+
+  it('lists validation profiles for standby task invocations', async () => {
+    const standbyId = 'update-verifier-hashes';
+    const validations = validationsDir('standby', standbyId);
+    await fs.mkdir(validations, { recursive: true });
+    await fs.writeFile(path.join(validations, 'base-signer.json'), '{}');
+    await fs.writeFile(path.join(validations, 'security-council-signer.json'), '{}');
+
+    const res = await GET(createRequest({ network: 'mainnet', upgradeId: standbyId }));
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({
+      configOptions: [
+        { name: 'base-signer', displayName: 'Base Signer' },
+        { name: 'security-council-signer', displayName: 'Security Council Signer' },
+      ],
     });
   });
 });
