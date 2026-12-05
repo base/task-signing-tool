@@ -12,6 +12,7 @@ import { NetworkType, TaskStatus } from '../types';
 
 let originalCwd: string;
 let tempDir: string;
+const ACTIVE_TASK_ID = '2025-06-04-task';
 
 beforeEach(async () => {
   originalCwd = process.cwd();
@@ -55,20 +56,20 @@ describe('loadProfile', () => {
   beforeEach(async () => {
     profilePath = path.join(
       tempDir,
-      'active/evm/tasks/task/config/mainnet/validations/signer.json'
+      `active/evm/tasks/${ACTIVE_TASK_ID}/config/mainnet/validations/signer.json`
     );
     await fs.mkdir(path.dirname(profilePath), { recursive: true });
   });
 
   it('reports a missing Validation profile as not-found', () => {
-    const call = () => createTaskCatalog(tempDir).loadProfile('task', 'mainnet', 'missing');
+    const call = () => createTaskCatalog(tempDir).loadProfile(ACTIVE_TASK_ID, 'mainnet', 'missing');
     expect(call).toThrow(TaskCatalogError);
     expect(call).toThrow(expect.objectContaining({ kind: 'not-found' }));
   });
 
   it('rethrows non-ENOENT profile read errors without wrapping them in TaskCatalogError', async () => {
     await fs.mkdir(profilePath);
-    const call = () => createTaskCatalog(tempDir).loadProfile('task', 'mainnet', 'signer');
+    const call = () => createTaskCatalog(tempDir).loadProfile(ACTIVE_TASK_ID, 'mainnet', 'signer');
     expect(call).toThrow(expect.objectContaining({ code: 'EISDIR' }));
     expect(call).not.toThrow(TaskCatalogError);
   });
@@ -80,7 +81,8 @@ describe('loadProfile', () => {
     'reports %s as invalid-profile with the validation summary',
     async (_label, content, detail) => {
       await fs.writeFile(profilePath, content);
-      const call = () => createTaskCatalog(tempDir).loadProfile('task', 'mainnet', 'signer');
+      const call = () =>
+        createTaskCatalog(tempDir).loadProfile(ACTIVE_TASK_ID, 'mainnet', 'signer');
       expect(call).toThrow(TaskCatalogError);
       expect(call).toThrow(expect.objectContaining({ kind: 'invalid-profile' }));
       expect(call).toThrow('Configuration has errors');
@@ -92,7 +94,7 @@ describe('loadProfile', () => {
   it.each(['taskId', 'network', 'name'])('rejects an invalid profile %s', field => {
     const call = () =>
       createTaskCatalog(tempDir).loadProfile(
-        field === 'taskId' ? '../task' : 'task',
+        field === 'taskId' ? '../task' : ACTIVE_TASK_ID,
         field === 'network' ? '../mainnet' : 'mainnet',
         field === 'name' ? '../signer' : 'signer'
       );
@@ -102,11 +104,14 @@ describe('loadProfile', () => {
 
   it('rejects a Validation profile symlinked outside the root', async () => {
     const root = path.join(tempDir, 'root');
-    const link = path.join(root, 'active/evm/tasks/task/config/mainnet/validations/signer.json');
+    const link = path.join(
+      root,
+      `active/evm/tasks/${ACTIVE_TASK_ID}/config/mainnet/validations/signer.json`
+    );
     await fs.mkdir(path.dirname(link), { recursive: true });
     await fs.writeFile(path.join(tempDir, 'outside.json'), JSON.stringify(profile));
     await fs.symlink(path.join(tempDir, 'outside.json'), link);
-    const call = () => createTaskCatalog(root).loadProfile('task', 'mainnet', 'signer');
+    const call = () => createTaskCatalog(root).loadProfile(ACTIVE_TASK_ID, 'mainnet', 'signer');
     expect(call).toThrow(TaskCatalogError);
     expect(call).toThrow(expect.objectContaining({ kind: 'outside-root' }));
   });
@@ -117,13 +122,27 @@ describe('loadProfile', () => {
       path.relative(path.dirname(profilePath), path.join(tempDir, 'shared.json')),
       profilePath
     );
-    expect(createTaskCatalog(tempDir).loadProfile('task', 'mainnet', 'signer')).toEqual(profile);
+    expect(createTaskCatalog(tempDir).loadProfile(ACTIVE_TASK_ID, 'mainnet', 'signer')).toEqual(
+      profile
+    );
   });
 
   it('loads the parsed Validation profile from the Task layout', async () => {
     await fs.writeFile(profilePath, JSON.stringify({ ...profile, ignored: true }));
     const catalog = createTaskCatalog(tempDir);
-    expect(catalog.loadProfile('task', 'mainnet', 'signer')).toEqual(profile);
+    expect(catalog.loadProfile(ACTIVE_TASK_ID, 'mainnet', 'signer')).toEqual(profile);
+  });
+
+  it('loads a standby Validation profile from standby/evm/tasks', async () => {
+    const standbyProfilePath = path.join(
+      tempDir,
+      'standby/evm/tasks/delay-upgrade-activation/config/mainnet/validations/base-signer.json'
+    );
+    await fs.mkdir(path.dirname(standbyProfilePath), { recursive: true });
+    await fs.writeFile(standbyProfilePath, JSON.stringify(profile));
+    expect(
+      createTaskCatalog(tempDir).loadProfile('delay-upgrade-activation', 'mainnet', 'base-signer')
+    ).toEqual(profile);
   });
 });
 
@@ -138,20 +157,20 @@ describe('taskDirs', () => {
     const root = path.join(tempDir, 'root');
     const tasks = path.join(root, 'active', 'evm', 'tasks');
     await fs.mkdir(tasks, { recursive: true });
-    await fs.symlink(path.join(tempDir, 'missing-outside'), path.join(tasks, 'task'));
-    expect(() => createTaskCatalog(root).taskDirs('task', 'mainnet')).toThrow(
+    await fs.symlink(path.join(tempDir, 'missing-outside'), path.join(tasks, ACTIVE_TASK_ID));
+    expect(() => createTaskCatalog(root).taskDirs(ACTIVE_TASK_ID, 'mainnet')).toThrow(
       expect.objectContaining({ kind: 'outside-root' })
     );
   });
 
   it('resolves a dangling relative symlink against its real parent', async () => {
     const root = path.join(tempDir, 'root');
-    const taskDir = path.join(root, 'active', 'evm', 'tasks', 'task');
+    const taskDir = path.join(root, 'active', 'evm', 'tasks', ACTIVE_TASK_ID);
     await fs.mkdir(taskDir, { recursive: true });
     await fs.mkdir(path.join(root, 's'));
     await fs.symlink('../../../../s', path.join(taskDir, 'signatures'));
     await fs.symlink('../../out/z', path.join(root, 's', 'mainnet'));
-    expect(() => createTaskCatalog(root).taskDirs('task', 'mainnet')).toThrow(
+    expect(() => createTaskCatalog(root).taskDirs(ACTIVE_TASK_ID, 'mainnet')).toThrow(
       expect.objectContaining({ kind: 'outside-root' })
     );
   });
@@ -159,24 +178,24 @@ describe('taskDirs', () => {
   it('allows internal symlinks and returns lexical paths through a symlinked root', async () => {
     const root = path.join(tempDir, 'root');
     const alias = path.join(tempDir, 'alias');
-    const taskDir = path.join(root, 'active', 'evm', 'tasks', 'task');
+    const taskDir = path.join(root, 'active', 'evm', 'tasks', ACTIVE_TASK_ID);
     await fs.mkdir(path.dirname(taskDir), { recursive: true });
     await fs.mkdir(path.join(root, 'shared'));
     await fs.symlink(root, alias);
     await fs.symlink(path.join(root, 'shared'), taskDir);
-    expect(createTaskCatalog(alias).taskDirs('task', 'mainnet')).toEqual({
+    expect(createTaskCatalog(alias).taskDirs(ACTIVE_TASK_ID, 'mainnet')).toEqual({
       evmDir: `${alias}/active/evm`,
-      taskDir: `${alias}/active/evm/tasks/task`,
-      signaturesDir: `${alias}/active/evm/tasks/task/signatures/mainnet`,
-      taskOriginDir: `${alias}/active/evm/tasks/task/config/mainnet`,
+      taskDir: `${alias}/active/evm/tasks/${ACTIVE_TASK_ID}`,
+      signaturesDir: `${alias}/active/evm/tasks/${ACTIVE_TASK_ID}/signatures/mainnet`,
+      taskOriginDir: `${alias}/active/evm/tasks/${ACTIVE_TASK_ID}/config/mainnet`,
     });
   });
 
   it.each([
     'active/evm',
-    'active/evm/tasks/task',
-    'active/evm/tasks/task/signatures',
-    'active/evm/tasks/task/config/mainnet',
+    `active/evm/tasks/${ACTIVE_TASK_ID}`,
+    `active/evm/tasks/${ACTIVE_TASK_ID}/signatures`,
+    `active/evm/tasks/${ACTIVE_TASK_ID}/config/mainnet`,
   ])('rejects a symlink escaping the root at %s', async relativePath => {
     const root = path.join(tempDir, 'catalog');
     const outside = path.join(tempDir, 'catalog-outside');
@@ -184,7 +203,7 @@ describe('taskDirs', () => {
     await fs.mkdir(outside, { recursive: true });
     await fs.mkdir(path.dirname(link), { recursive: true });
     await fs.symlink(outside, link);
-    const call = () => createTaskCatalog(root).taskDirs('task', 'mainnet');
+    const call = () => createTaskCatalog(root).taskDirs(ACTIVE_TASK_ID, 'mainnet');
     expect(call).toThrow(TaskCatalogError);
     expect(call).toThrow(expect.objectContaining({ kind: 'outside-root' }));
   });
@@ -212,18 +231,55 @@ describe('taskDirs', () => {
       taskOriginDir: `${tempDir}/active/evm/tasks/2025-06-04-upgrade_foo/config/mainnet`,
     });
   });
+
+  it('resolves standby tasks under standby/evm/tasks while retaining the shared active/evm project', async () => {
+    await fs.mkdir(path.join(tempDir, 'standby', 'evm', 'tasks', 'delay-upgrade-activation'), {
+      recursive: true,
+    });
+    const catalog = createTaskCatalog(tempDir);
+    expect(catalog.taskDirs('delay-upgrade-activation', 'mainnet')).toEqual({
+      evmDir: `${tempDir}/active/evm`,
+      taskDir: `${tempDir}/standby/evm/tasks/delay-upgrade-activation`,
+      signaturesDir: `${tempDir}/standby/evm/tasks/delay-upgrade-activation/signatures/mainnet`,
+      taskOriginDir: `${tempDir}/standby/evm/tasks/delay-upgrade-activation/config/mainnet`,
+    });
+  });
+
+  it('does not resolve a dateless directory inside active/evm/tasks as a standby task', async () => {
+    await fs.mkdir(path.join(tempDir, 'active', 'evm', 'tasks', 'dateless-not-active'), {
+      recursive: true,
+    });
+    const call = () => createTaskCatalog(tempDir).taskDirs('dateless-not-active', 'mainnet');
+    expect(call).toThrow(TaskCatalogError);
+    expect(call).toThrow(expect.objectContaining({ kind: 'not-found' }));
+  });
+
+  it('rejects an escaping symlink inside a standby task', async () => {
+    const root = path.join(tempDir, 'catalog');
+    const outside = path.join(tempDir, 'outside');
+    const link = path.join(root, 'standby', 'evm', 'tasks', 'delay-upgrade-activation');
+    await fs.mkdir(outside, { recursive: true });
+    await fs.mkdir(path.dirname(link), { recursive: true });
+    await fs.symlink(outside, link);
+    const call = () => createTaskCatalog(root).taskDirs('delay-upgrade-activation', 'mainnet');
+    expect(call).toThrow(TaskCatalogError);
+    expect(call).toThrow(expect.objectContaining({ kind: 'outside-root' }));
+  });
 });
 
 describe('listProfiles', () => {
   it('lists an in-root symlinked Validation profile alongside a regular file', async () => {
-    const validations = path.join(tempDir, 'active/evm/tasks/task/config/mainnet/validations');
+    const validations = path.join(
+      tempDir,
+      `active/evm/tasks/${ACTIVE_TASK_ID}/config/mainnet/validations`
+    );
     await fs.mkdir(validations, { recursive: true });
     await fs.writeFile(path.join(validations, 'regular.json'), '{}');
     const shared = path.join(tempDir, 'shared.json');
     await fs.writeFile(shared, '{}');
     await fs.symlink(path.relative(validations, shared), path.join(validations, 'signer.json'));
 
-    expect(createTaskCatalog(tempDir).listProfiles('task', 'mainnet')).toEqual([
+    expect(createTaskCatalog(tempDir).listProfiles(ACTIVE_TASK_ID, 'mainnet')).toEqual([
       { name: 'regular', displayName: 'Regular' },
       { name: 'signer', displayName: 'Signer' },
     ]);
@@ -233,7 +289,10 @@ describe('listProfiles', () => {
     'omits %s profile symlinks without dropping other profiles',
     async kind => {
       const root = path.join(tempDir, 'root');
-      const validations = path.join(root, 'active/evm/tasks/task/config/mainnet/validations');
+      const validations = path.join(
+        root,
+        `active/evm/tasks/${ACTIVE_TASK_ID}/config/mainnet/validations`
+      );
       await fs.mkdir(validations, { recursive: true });
       await fs.writeFile(path.join(validations, 'regular.json'), '{}');
       const shared = path.join(root, 'shared.json');
@@ -249,7 +308,7 @@ describe('listProfiles', () => {
       }
       await fs.symlink(target, path.join(validations, 'bad-profile.json'));
 
-      expect(createTaskCatalog(root).listProfiles('task', 'mainnet')).toEqual([
+      expect(createTaskCatalog(root).listProfiles(ACTIVE_TASK_ID, 'mainnet')).toEqual([
         { name: 'regular', displayName: 'Regular' },
         { name: 'signer', displayName: 'Signer' },
       ]);
@@ -262,7 +321,7 @@ describe('listProfiles', () => {
       'active',
       'evm',
       'tasks',
-      'task',
+      ACTIVE_TASK_ID,
       'config',
       'mainnet',
       'validations'
@@ -270,7 +329,7 @@ describe('listProfiles', () => {
     await fs.mkdir(path.dirname(validations), { recursive: true });
     await fs.writeFile(validations, 'not a directory');
 
-    const call = () => createTaskCatalog(tempDir).listProfiles('task', 'mainnet');
+    const call = () => createTaskCatalog(tempDir).listProfiles(ACTIVE_TASK_ID, 'mainnet');
     expect(call).not.toThrow(TaskCatalogError);
     expect(call).toThrow(expect.objectContaining({ code: 'ENOTDIR' }));
   });
@@ -279,9 +338,11 @@ describe('listProfiles', () => {
     'reports not-found for missing validations (Task exists: %s)',
     async taskExists => {
       if (taskExists) {
-        await fs.mkdir(path.join(tempDir, 'active', 'evm', 'tasks', 'task'), { recursive: true });
+        await fs.mkdir(path.join(tempDir, 'active', 'evm', 'tasks', ACTIVE_TASK_ID), {
+          recursive: true,
+        });
       }
-      const call = () => createTaskCatalog(tempDir).listProfiles('task', 'mainnet');
+      const call = () => createTaskCatalog(tempDir).listProfiles(ACTIVE_TASK_ID, 'mainnet');
       expect(call).toThrow(TaskCatalogError);
       expect(call).toThrow(expect.objectContaining({ kind: 'not-found' }));
     }
@@ -289,10 +350,10 @@ describe('listProfiles', () => {
 
   it.each([
     'active/evm',
-    'active/evm/tasks/task',
-    'active/evm/tasks/task/signatures/mainnet',
-    'active/evm/tasks/task/config/mainnet',
-    'active/evm/tasks/task/config/mainnet/validations',
+    `active/evm/tasks/${ACTIVE_TASK_ID}`,
+    `active/evm/tasks/${ACTIVE_TASK_ID}/signatures/mainnet`,
+    `active/evm/tasks/${ACTIVE_TASK_ID}/config/mainnet`,
+    `active/evm/tasks/${ACTIVE_TASK_ID}/config/mainnet/validations`,
   ])('rejects an escaping profile listing path at %s', async relativePath => {
     const root = path.join(tempDir, 'root');
     const outside = path.join(tempDir, 'outside');
@@ -300,7 +361,7 @@ describe('listProfiles', () => {
     await fs.mkdir(outside);
     await fs.mkdir(path.dirname(link), { recursive: true });
     await fs.symlink(outside, link);
-    const call = () => createTaskCatalog(root).listProfiles('task', 'mainnet');
+    const call = () => createTaskCatalog(root).listProfiles(ACTIVE_TASK_ID, 'mainnet');
     expect(call).toThrow(TaskCatalogError);
     expect(call).toThrow(expect.objectContaining({ kind: 'outside-root' }));
   });
@@ -322,7 +383,7 @@ describe('listProfiles', () => {
       'active',
       'evm',
       'tasks',
-      'task',
+      ACTIVE_TASK_ID,
       'config',
       'mainnet',
       'validations'
@@ -335,9 +396,24 @@ describe('listProfiles', () => {
     await fs.mkdir(path.join(validations, 'directory.json'));
 
     const catalog = createTaskCatalog(tempDir);
-    expect(catalog.listProfiles('task', 'mainnet')).toEqual([
+    expect(catalog.listProfiles(ACTIVE_TASK_ID, 'mainnet')).toEqual([
       { name: 'a-first', displayName: 'A First' },
       { name: 'z-last', displayName: 'Z Last' },
+    ]);
+  });
+
+  it('lists validation profiles from a standby invocation', async () => {
+    const validations = path.join(
+      tempDir,
+      'standby/evm/tasks/update-verifier-hashes/config/mainnet/validations'
+    );
+    await fs.mkdir(validations, { recursive: true });
+    await fs.writeFile(path.join(validations, 'security-council-signer.json'), '{}');
+    await fs.writeFile(path.join(validations, 'base-signer.json'), '{}');
+
+    expect(createTaskCatalog(tempDir).listProfiles('update-verifier-hashes', 'mainnet')).toEqual([
+      { name: 'base-signer', displayName: 'Base Signer' },
+      { name: 'security-council-signer', displayName: 'Security Council Signer' },
     ]);
   });
 });
@@ -615,5 +691,149 @@ describe('listTasks', () => {
     const upgrades = createTaskCatalog(tempDir).listTasks(NetworkType.Mainnet);
 
     expect(upgrades.map(u => u.id)).toEqual(['2025-06-04-upgrade-foo']);
+  });
+
+  async function makeStandbyTask(
+    id: string,
+    options?: {
+      network?: string;
+      validationFiles?: string[];
+      readme?: string;
+      networkReadme?: string;
+    }
+  ) {
+    const taskDir = path.join(tempDir, 'standby', 'evm', 'tasks', id);
+    await fs.mkdir(taskDir, { recursive: true });
+    if (options?.readme !== undefined) {
+      await fs.writeFile(path.join(taskDir, 'README.md'), options.readme);
+    }
+    if (options?.network) {
+      const networkDir = path.join(taskDir, 'config', options.network);
+      await fs.mkdir(networkDir, { recursive: true });
+      if (options.networkReadme !== undefined) {
+        await fs.writeFile(path.join(networkDir, 'README.md'), options.networkReadme);
+      }
+      if (options.validationFiles !== undefined) {
+        const validationsDir = path.join(networkDir, 'validations');
+        await fs.mkdir(validationsDir, { recursive: true });
+        for (const fileName of options.validationFiles) {
+          await fs.writeFile(path.join(validationsDir, fileName), '{}');
+        }
+      }
+    }
+    return taskDir;
+  }
+
+  it('does not discover canonical standby operations without a JSON validation profile', async () => {
+    for (const id of [
+      'update-verifier-hashes',
+      'release-directory-register',
+      'release-directory-disable',
+      'delay-upgrade-activation',
+    ]) {
+      await makeStandbyTask(id, { readme: `# ${id}\n\nStatus: READY TO SIGN\n` });
+    }
+    await makeStandbyTask('empty-validations', { network: 'mainnet', validationFiles: [] });
+    await makeStandbyTask('non-json-only', {
+      network: 'mainnet',
+      validationFiles: ['README.md', 'profile.JSON'],
+    });
+    const dirJsonTask = await makeStandbyTask('dir-named-json', {
+      network: 'mainnet',
+      validationFiles: [],
+    });
+    await fs.mkdir(path.join(dirJsonTask, 'config/mainnet/validations/nested.json'));
+
+    const catalog = createTaskCatalog(tempDir);
+    expect(catalog.listTasks(NetworkType.Mainnet)).toEqual([]);
+    expect(catalog.listTasks(NetworkType.Sepolia)).toEqual([]);
+  });
+
+  it('discovers standby invocations once JSON validations exist while keeping active and archive rules', async () => {
+    await makeTask('2026-10-01-active', 'mainnet');
+    await makeTask('dateless-not-active', 'mainnet');
+    await fs.mkdir(
+      path.join(tempDir, 'archive/evm/tasks/2026-10-02-historical/config/mainnet/validations'),
+      { recursive: true }
+    );
+    await fs.writeFile(
+      path.join(
+        tempDir,
+        'archive/evm/tasks/2026-10-02-historical/config/mainnet/validations/base-signer.json'
+      ),
+      '{}'
+    );
+    await makeStandbyTask('2026-10-03-dated-standby', {
+      network: 'mainnet',
+      validationFiles: ['base-signer.json'],
+    });
+    await makeStandbyTask('Bad_Standby_Name', {
+      network: 'mainnet',
+      validationFiles: ['base-signer.json'],
+    });
+    const standbyTask = await makeStandbyTask('delay-upgrade-activation', {
+      network: 'mainnet',
+      readme: '# Canonical Delay\n\nCanonical description.',
+      networkReadme: '# Delay Activation\n\nStatus: READY TO SIGN\n\nInvocation description.',
+    });
+
+    const catalog = createTaskCatalog(tempDir);
+    expect(catalog.listTasks(NetworkType.Mainnet).map(task => task.id)).toEqual([
+      '2026-10-01-active',
+    ]);
+
+    const validationsDir = path.join(standbyTask, 'config', 'mainnet', 'validations');
+    await fs.mkdir(validationsDir);
+    expect(catalog.listTasks(NetworkType.Mainnet).map(task => task.id)).toEqual([
+      '2026-10-01-active',
+    ]);
+
+    await fs.writeFile(path.join(validationsDir, 'base-signer.json'), '{}');
+    const mainnetTasks = catalog.listTasks(NetworkType.Mainnet);
+    expect(mainnetTasks.map(task => task.id)).toEqual([
+      'delay-upgrade-activation',
+      '2026-10-01-active',
+    ]);
+    expect(mainnetTasks[0]).toEqual({
+      id: 'delay-upgrade-activation',
+      name: 'Delay Activation',
+      description: 'Invocation description.',
+      date: 'delay-upgrade-activation',
+      network: NetworkType.Mainnet,
+      status: TaskStatus.ReadyToSign,
+    });
+    expect(catalog.listTasks(NetworkType.Sepolia)).toEqual([]);
+  });
+
+  it('ignores escaping and broken standby profile symlinks during discovery and omits escaping standby trees', async () => {
+    const root = path.join(tempDir, 'catalog');
+    const outside = path.join(tempDir, 'outside');
+    await fs.mkdir(outside, { recursive: true });
+    await fs.writeFile(path.join(outside, 'profile.json'), '{}');
+    await fs.mkdir(path.join(root, 'active/evm/tasks/2026-10-01-safe/config/mainnet/validations'), {
+      recursive: true,
+    });
+    const badStandbyValidations = path.join(
+      root,
+      'standby/evm/tasks/bad-symlinks/config/mainnet/validations'
+    );
+    await fs.mkdir(badStandbyValidations, { recursive: true });
+    await fs.symlink(
+      path.join(outside, 'profile.json'),
+      path.join(badStandbyValidations, 'escaping.json')
+    );
+    await fs.symlink(
+      path.join(root, 'missing.json'),
+      path.join(badStandbyValidations, 'broken.json')
+    );
+    const escapingStandby = path.join(root, 'standby/evm/tasks/escaping-standby/config');
+    await fs.mkdir(escapingStandby, { recursive: true });
+    await fs.symlink(outside, path.join(escapingStandby, 'mainnet'));
+
+    expect(
+      createTaskCatalog(root)
+        .listTasks(NetworkType.Mainnet)
+        .map(task => task.id)
+    ).toEqual(['2026-10-01-safe']);
   });
 });

@@ -20,16 +20,12 @@ const config = {
   skipTaskOriginValidation: true,
 };
 
+const mockSimulate = jest.fn<(...args: unknown[]) => Promise<unknown>>();
+
 jest.unstable_mockModule('../state-diff', () => ({
   StateDiffClient: class {
-    async simulate() {
-      return {
-        result: {
-          stateOverrides: [],
-          stateChanges: [],
-          expectedDomainAndMessageHashes: hashes,
-        },
-      };
+    async simulate(...args: unknown[]) {
+      return mockSimulate(...args);
     }
   },
 }));
@@ -61,6 +57,13 @@ describe('validateUpgrade', () => {
     process.chdir(fixtureRoot);
     resetContractDeploymentsRootCacheForTests();
     ({ validateUpgrade } = await import('../validation-service'));
+    mockSimulate.mockResolvedValue({
+      result: {
+        stateOverrides: [],
+        stateChanges: [],
+        expectedDomainAndMessageHashes: hashes,
+      },
+    });
   });
 
   afterAll(async () => {
@@ -86,6 +89,34 @@ describe('validateUpgrade', () => {
     const result = await validateUpgrade(opts);
 
     expect(result).toMatchObject({ ledgerId: 7 });
+  });
+
+  it('loads a standby validation profile and simulates inside the shared active/evm project', async () => {
+    mockSimulate.mockClear();
+    const standbyId = 'delay-upgrade-activation';
+    const standbyProfilePath = path.join(
+      fixtureRoot,
+      'standby/evm/tasks',
+      standbyId,
+      'config',
+      NetworkType.Mainnet,
+      'validations/base-signer.json'
+    );
+    await fs.mkdir(path.dirname(standbyProfilePath), { recursive: true });
+    await fs.writeFile(standbyProfilePath, JSON.stringify(config));
+
+    const result = await validateUpgrade({
+      upgradeId: standbyId,
+      network: NetworkType.Mainnet,
+      taskConfigFileName: 'base-signer',
+    });
+
+    expect(result).toMatchObject({ ledgerId: 7 });
+    expect(mockSimulate).toHaveBeenCalledWith(
+      config.rpcUrl,
+      ['forge', 'script', 'Test'],
+      path.join(fixtureRoot, 'active', 'evm')
+    );
   });
 
   it('returns the loaded validation profile ledgerId when task origin signatures are missing', async () => {
