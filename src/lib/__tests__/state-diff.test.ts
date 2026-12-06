@@ -1,12 +1,17 @@
-import { describe, expect, it } from '@jest/globals';
+import { describe, expect, it, jest } from '@jest/globals';
+import { promises as fs } from 'fs';
+import os from 'os';
+import path from 'path';
 import { Address, Hex } from 'viem';
 import {
   addressMappingSlot,
   arrayDataSlot,
   collectMappingKeys,
   ContractCfg,
+  parseAndValidateForgeCommand,
   resolveSlot,
   SlotCfg,
+  SimulationInProgressError,
   StateDiffClient,
 } from '../state-diff';
 
@@ -179,6 +184,7 @@ describe('state diff descriptions', () => {
     const diffs = Array.from(
       client['buildDiffsMap']([
         {
+          reverted: false,
           storageAccesses: [
             {
               account: address,
@@ -245,5 +251,405 @@ describe('collectMappingKeys', () => {
     ]);
 
     expect(keys).toEqual([repeated]);
+  });
+});
+
+describe('reverted access filtering', () => {
+  const address = '0x0000000000000000000000000000000000000001';
+  const otherAddress = '0x0000000000000000000000000000000000000002';
+
+  it('skips reverted account and storage accesses in buildDiffsMap without polluting slotValues', () => {
+    const client = new StateDiffClient();
+    const diffs = client['buildDiffsMap']([
+      {
+        reverted: false,
+        storageAccesses: [
+          {
+            account: address,
+            slot: slot(1),
+            isWrite: false,
+            previousValue: slot(13),
+            newValue: slot(13),
+            reverted: false,
+          },
+          {
+            account: address,
+            slot: offsetSlot(TIMESTAMPS_BASE, 3),
+            isWrite: true,
+            previousValue: slot(0),
+            newValue: slot(1),
+            reverted: false,
+          },
+          // Reverted storage write inside a non-reverted call must be ignored.
+          {
+            account: address,
+            slot: slot(1),
+            isWrite: true,
+            previousValue: slot(13),
+            newValue: slot(99),
+            reverted: true,
+          },
+          {
+            account: address,
+            slot: slot(5),
+            isWrite: true,
+            previousValue: slot(0),
+            newValue: slot(42),
+            reverted: true,
+          },
+        ],
+      },
+      // Entire reverted subcall must be ignored.
+      {
+        reverted: true,
+        storageAccesses: [
+          {
+            account: address,
+            slot: slot(1),
+            isWrite: true,
+            previousValue: slot(13),
+            newValue: slot(200),
+            reverted: false,
+          },
+          {
+            account: otherAddress,
+            slot: slot(7),
+            isWrite: true,
+            previousValue: slot(0),
+            newValue: slot(9),
+            reverted: false,
+          },
+        ],
+      },
+    ]);
+
+    expect(Array.from(diffs.keys())).toEqual([address]);
+    const accountDiff = diffs.get(address);
+    expect(Array.from(accountDiff!.storageDiffs.keys())).toEqual([offsetSlot(TIMESTAMPS_BASE, 3)]);
+    expect(accountDiff!.slotValues.get(slot(1))).toBe(slot(13));
+  });
+
+  it('skips reverted account accesses in extractBalanceChanges', () => {
+    const client = new StateDiffClient();
+    const changes = client['extractBalanceChanges']({ contracts: {} }, '1', [
+      {
+        account: address,
+        kind: 0,
+        oldBalance: BigInt(100),
+        newBalance: BigInt(150),
+        reverted: false,
+      },
+      {
+        account: address,
+        kind: 0,
+        oldBalance: BigInt(150),
+        newBalance: BigInt(0),
+        reverted: true,
+      },
+      {
+        account: otherAddress,
+        kind: 0,
+        oldBalance: BigInt(500),
+        newBalance: BigInt(1000),
+        reverted: true,
+      },
+    ]);
+
+    expect(changes).toHaveLength(1);
+    expect(changes[0]).toMatchObject({
+      address: '0x0000000000000000000000000000000000000001',
+      before: slot(100),
+      after: slot(150),
+    });
+  });
+});
+
+describe('getDomainAndMessageHashes', () => {
+  const client = new StateDiffClient();
+  const domain = 'a1'.repeat(32);
+  const message = 'B2'.repeat(32);
+
+  it('parses a valid 0x1901-prefixed EIP-712 payload', () => {
+    expect(client['getDomainAndMessageHashes'](`  0x1901${domain}${message}\n`)).toEqual({
+      domainHash: `0x${domain}`,
+      messageHash: `0x${message}`,
+    });
+  });
+
+  it.each([
+    ['wrong version byte', `0x1900${domain}${message}`],
+    ['arbitrary 0x prefix', `0xdead${domain}${message}`],
+    ['missing 0x1901 prefix', `0x${domain}${message}`],
+    ['missing 0x', `1901${domain}${message}`],
+    ['too short', `0x1901${domain}${'b'.repeat(62)}`],
+    ['too long', `0x1901${domain}${message}00`],
+    ['non-hex characters', `0x1901${'g'.repeat(128)}`],
+    ['embedded whitespace', `0x1901${domain} ${message.slice(1)}`],
+  ])('rejects malformed dataToSign (%s)', (_label, input) => {
+    expect(() => client['getDomainAndMessageHashes'](input)).toThrow();
+  });
+});
+
+describe('StateDiffClient.runCommand', () => {
+  const client = new StateDiffClient();
+
+  it('rejects cleanly when spawning a nonexistent binary (ENOENT)', async () => {
+    await expect(
+      client['runCommand'](
+        'definitely-not-a-real-binary-xyz-12345',
+        [],
+        process.cwd(),
+        5000,
+        process.env
+      )
+    ).rejects.toThrow(/ENOENT/);
+  });
+
+  it('rejects with a timeout error when a command times out on SIGTERM', async () => {
+    await expect(
+      client['runCommand'](
+        process.execPath,
+        ['-e', 'setInterval(() => {}, 1000)'],
+        process.cwd(),
+        100,
+        process.env,
+        100
+      )
+    ).rejects.toThrow(/timed out after 100ms/);
+  });
+
+  it('escalates to SIGKILL and rejects with a timeout error when a child ignores SIGTERM', async () => {
+    const startedAt = Date.now();
+    await expect(
+      client['runCommand'](
+        '/bin/sh',
+        ['-c', 'trap "" TERM; exec sleep 60'],
+        process.cwd(),
+        150,
+        process.env,
+        150
+      )
+    ).rejects.toThrow(/timed out after 150ms/);
+    expect(Date.now() - startedAt).toBeGreaterThanOrEqual(250);
+  });
+});
+
+describe('StateDiffClient.simulate concurrency guard', () => {
+  it('rejects overlapping simulations in the same resolved evmDir and releases on exit', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'state-diff-lock-'));
+    const evmDir = path.join(tmpRoot, 'evm');
+    const otherDir = path.join(tmpRoot, 'other-evm');
+    const symlinkDir = path.join(tmpRoot, 'evm-link');
+    await fs.mkdir(evmDir, { recursive: true });
+    await fs.mkdir(otherDir, { recursive: true });
+    await fs.symlink(evmDir, symlinkDir);
+
+    let releaseFirst!: () => void;
+    const firstBlocked = new Promise<void>(resolve => {
+      releaseFirst = resolve;
+    });
+
+    const clientA = new StateDiffClient(0, tmpRoot);
+    const clientB = new StateDiffClient(0, tmpRoot);
+
+    const spyA = jest
+      .spyOn(
+        clientA as unknown as {
+          runCommand: () => Promise<{ stdout: string; stderr: string; code: number | null }>;
+        },
+        'runCommand'
+      )
+      .mockImplementation(async () => {
+        await firstBlocked;
+        return { stdout: '', stderr: 'boom', code: 1 };
+      });
+    const spyB = jest
+      .spyOn(
+        clientB as unknown as {
+          runCommand: () => Promise<{ stdout: string; stderr: string; code: number | null }>;
+        },
+        'runCommand'
+      )
+      .mockResolvedValue({ stdout: '', stderr: 'boom', code: 1 });
+
+    try {
+      const firstRun = clientA.simulate('http://127.0.0.1:8545', ['forge', 'script', 'A'], evmDir);
+
+      // Same evmDir via a different client instance and via a symlink must both reject.
+      await expect(
+        clientB.simulate('http://127.0.0.1:8545', ['forge', 'script', 'B'], evmDir)
+      ).rejects.toBeInstanceOf(SimulationInProgressError);
+      await expect(
+        clientB.simulate('http://127.0.0.1:8545', ['forge', 'script', 'B'], symlinkDir)
+      ).rejects.toBeInstanceOf(SimulationInProgressError);
+
+      // A distinct evmDir is not blocked.
+      await expect(
+        clientB.simulate('http://127.0.0.1:8545', ['forge', 'script', 'C'], otherDir)
+      ).rejects.toThrow(/exit code 1/);
+
+      // Rejecting overlapping calls must not have cleared the active lock.
+      await expect(
+        clientB.simulate('http://127.0.0.1:8545', ['forge', 'script', 'B'], evmDir)
+      ).rejects.toBeInstanceOf(SimulationInProgressError);
+
+      releaseFirst();
+      await expect(firstRun).rejects.toThrow(/exit code 1/);
+
+      // Once the first run settles, the lock is released and another run can enter.
+      await expect(
+        clientB.simulate('http://127.0.0.1:8545', ['forge', 'script', 'B'], evmDir)
+      ).rejects.toThrow(/exit code 1/);
+      expect(spyA).toHaveBeenCalledTimes(1);
+      expect(spyB).toHaveBeenCalledTimes(2);
+    } finally {
+      spyA.mockRestore();
+      spyB.mockRestore();
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('parseAndValidateForgeCommand and extractCommandDetails', () => {
+  const client = new StateDiffClient();
+
+  it('parses valid forge and mise exec -- forge commands with uppercase env vars', () => {
+    const forgeParts = parseAndValidateForgeCommand(
+      `L2_GAS_LIMIT=1000000 SIMULATE_WITHOUT_LEDGER=1 EXTRA_FLAG="--foo=bar" forge script script/Upgrade.s.sol:Upgrade --sig 'run(uint256, address)' --sender 0x1234`
+    );
+    expect(forgeParts).toEqual([
+      'L2_GAS_LIMIT=1000000',
+      'SIMULATE_WITHOUT_LEDGER=1',
+      'EXTRA_FLAG=--foo=bar',
+      'forge',
+      'script',
+      'script/Upgrade.s.sol:Upgrade',
+      '--sig',
+      'run(uint256, address)',
+      '--sender',
+      '0x1234',
+    ]);
+    expect(client['extractCommandDetails'](forgeParts)).toEqual({
+      command: 'forge',
+      args: [
+        'script',
+        'script/Upgrade.s.sol:Upgrade',
+        '--sig',
+        'run(uint256, address)',
+        '--sender',
+        '0x1234',
+      ],
+      env: {
+        L2_GAS_LIMIT: '1000000',
+        SIMULATE_WITHOUT_LEDGER: '1',
+        EXTRA_FLAG: '--foo=bar',
+      },
+    });
+
+    const miseParts = parseAndValidateForgeCommand(
+      `FOUNDRY_PROFILE=default mise exec -- forge script script/Upgrade.s.sol --sig 'run()'`
+    );
+    expect(miseParts).toEqual([
+      'FOUNDRY_PROFILE=default',
+      'mise',
+      'exec',
+      '--',
+      'forge',
+      'script',
+      'script/Upgrade.s.sol',
+      '--sig',
+      'run()',
+    ]);
+    expect(client['extractCommandDetails'](miseParts)).toEqual({
+      command: 'mise',
+      args: ['exec', '--', 'forge', 'script', 'script/Upgrade.s.sol', '--sig', 'run()'],
+      env: { FOUNDRY_PROFILE: 'default' },
+    });
+  });
+
+  it.each([
+    ['empty string', ''],
+    ['whitespace only', '   '],
+    ['env vars only', 'L2_GAS_LIMIT=123'],
+    ['semicolon operator', 'forge script Test; id'],
+    ['logical and', 'forge script Test && id'],
+    ['logical or', 'forge script Test || id'],
+    ['pipe operator', 'forge script Test | cat'],
+    ['output redirect', 'forge script Test > /tmp/out'],
+    ['input redirect', 'forge script Test < /etc/passwd'],
+    ['subshell', 'forge script $(whoami)'],
+    ['background operator', 'forge script Test &'],
+    ['glob wildcard', 'forge script *.sol'],
+    ['comment token', 'forge script Test # comment'],
+    ['arbitrary binary', 'bash -c "echo hi"'],
+    ['absolute path to forge', '/usr/local/bin/forge script Test'],
+    ['relative path to forge', './forge script Test'],
+    ['mise run', 'mise run build'],
+    ['mise exec non-forge', 'mise exec -- bash -c id'],
+    ['mise exec extra flag', 'mise exec -C /tmp -- forge script Test'],
+    ['mise exec missing separator', 'mise exec forge script Test'],
+    ['--ffi flag on forge', 'forge script Test --ffi'],
+    ['--ffi=true flag on forge', 'forge script Test --ffi=true'],
+    ['--ffi=false flag on forge', 'forge script Test --ffi=false'],
+    ['--ffi flag on mise exec -- forge', 'mise exec -- forge script Test --ffi'],
+    ['--ffi=1 flag on mise exec -- forge', 'mise exec -- forge script Test --ffi=1'],
+    ['lowercase env var', 'foo=bar forge script Test'],
+    ['underscore-prefixed env var', '_FOO=bar forge script Test'],
+    ['digit-prefixed env var', '1FOO=bar forge script Test'],
+    ['hyphenated env var', 'FOO-BAR=1 forge script Test'],
+    ['empty env var name', '=bar forge script Test'],
+  ])('rejects invalid command (%s)', (_label, cmd) => {
+    expect(() => parseAndValidateForgeCommand(cmd)).toThrow();
+  });
+
+  it.each([
+    'PATH',
+    'LD_PRELOAD',
+    'LD_LIBRARY_PATH',
+    'DYLD_INSERT_LIBRARIES',
+    'DYLD_LIBRARY_PATH',
+    'NODE_OPTIONS',
+    'NODE_PATH',
+    'MISE_CONFIG_FILE',
+    'MISE_TRUSTED_CONFIG_PATHS',
+    'FOUNDRY_FFI',
+    'SHELL',
+    'ENV',
+    'BASH_ENV',
+    'IFS',
+    'HOME',
+    'XDG_CONFIG_HOME',
+    'XDG_DATA_HOME',
+    'HTTP_PROXY',
+    'HTTPS_PROXY',
+    'ALL_PROXY',
+    'NO_PROXY',
+    'SSL_CERT_FILE',
+    'GOPATH',
+    'GOBIN',
+  ])(
+    'rejects denied env var %s in both parseAndValidateForgeCommand and extractCommandDetails',
+    envVar => {
+      const cmd = `${envVar}=bad forge script Test`;
+      expect(() => parseAndValidateForgeCommand(cmd)).toThrow(
+        new RegExp(`Environment variable "${envVar}" is not allowed`)
+      );
+      expect(() =>
+        client['extractCommandDetails']([`${envVar}=bad`, 'forge', 'script', 'Test'])
+      ).toThrow(new RegExp(`Environment variable "${envVar}" is not allowed`));
+    }
+  );
+
+  it('enforces the same command allowlist and --ffi ban directly in extractCommandDetails', () => {
+    expect(() => client['extractCommandDetails'](['sh', '-c', 'id'])).toThrow(/Disallowed command/);
+    expect(() => client['extractCommandDetails'](['mise', 'exec', '--', 'sh'])).toThrow(
+      /Disallowed command/
+    );
+    expect(() => client['extractCommandDetails'](['forge', 'script', 'Test', '--ffi'])).toThrow(
+      /--ffi/
+    );
+    expect(() =>
+      client['extractCommandDetails'](['mise', 'exec', '--', 'forge', 'script', '--ffi=true'])
+    ).toThrow(/--ffi=true/);
   });
 });

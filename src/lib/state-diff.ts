@@ -1,6 +1,7 @@
 import { spawn } from 'child_process';
-import { promises as fs } from 'fs';
+import { promises as fs, realpathSync } from 'fs';
 import path from 'path';
+import { parse as shellParse } from 'shell-quote';
 import {
   createPublicClient,
   http,
@@ -18,7 +19,7 @@ import { buildSafeTxTypedData, type SafeTxTypedData } from './safe-typed-data';
 
 type ParsedInput = {
   targetSafe: string;
-  dataToSign: string; // concatenated 0x + domain(32B) + message(32B)
+  dataToSign: string; // EIP-712 0x1901 + domain(32B) + message(32B)
   stateDiff: string; // hex-encoded ABI tuple[]
   preimages: string; // hex-encoded ABI tuple[]
   overrides: string; // hex-encoded ABI tuple
@@ -104,6 +105,130 @@ export type SlotResolutionCtx = {
   slotValues?: Map<Hex, Hex>;
 };
 
+const ENV_VAR_NAME_REGEX = /^[A-Z][A-Z0-9_]*$/;
+
+const DENIED_ENV_VARS = new Set([
+  'PATH',
+  'NODE_OPTIONS',
+  'NODE_PATH',
+  'FOUNDRY_FFI',
+  'SHELL',
+  'ENV',
+  'BASH_ENV',
+  'IFS',
+  'HOME',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'ALL_PROXY',
+  'NO_PROXY',
+  'SSL_CERT_FILE',
+  'GOPATH',
+  'GOBIN',
+]);
+
+const DENIED_ENV_VAR_PREFIXES = ['LD_', 'DYLD_', 'MISE_', 'XDG_'] as const;
+
+const RUN_COMMAND_KILL_GRACE_MS = 5000;
+
+export class SimulationInProgressError extends Error {
+  constructor(public readonly workdir: string) {
+    super(`A state-diff simulation is already in progress in ${workdir}`);
+    this.name = 'SimulationInProgressError';
+  }
+}
+
+const activeSimulations = new Set<string>();
+
+function resolveWorkdirLockKey(normalizedWorkdir: string): string {
+  try {
+    return realpathSync(normalizedWorkdir);
+  } catch {
+    return normalizedWorkdir;
+  }
+}
+
+function isDeniedEnvVar(key: string): boolean {
+  return DENIED_ENV_VARS.has(key) || DENIED_ENV_VAR_PREFIXES.some(prefix => key.startsWith(prefix));
+}
+
+function extractAndValidateCommandDetails(commandParts: string[]): {
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+} {
+  if (commandParts.length === 0) {
+    throw new Error('StateDiffClient::extractCommandDetails: No command provided to execute.');
+  }
+
+  const envAssignments: Record<string, string> = {};
+  let index = 0;
+
+  while (index < commandParts.length && commandParts[index].includes('=')) {
+    const token = commandParts[index];
+    const eqIdx = token.indexOf('=');
+    const key = token.slice(0, eqIdx);
+    const value = token.slice(eqIdx + 1);
+
+    if (!ENV_VAR_NAME_REGEX.test(key)) {
+      throw new Error(`Invalid environment variable name "${key}": must match ^[A-Z][A-Z0-9_]*$.`);
+    }
+    if (isDeniedEnvVar(key)) {
+      throw new Error(`Environment variable "${key}" is not allowed in forge commands.`);
+    }
+
+    envAssignments[key] = value;
+    index += 1;
+  }
+
+  if (index >= commandParts.length) {
+    throw new Error(
+      'StateDiffClient::extractCommandDetails: Command missing after environment assignments.'
+    );
+  }
+
+  const rest = commandParts.slice(index);
+  let command: string;
+  let args: string[];
+  let forgeArgs: string[];
+
+  if (rest[0] === 'forge') {
+    command = 'forge';
+    args = rest.slice(1);
+    forgeArgs = args;
+  } else if (rest[0] === 'mise' && rest[1] === 'exec' && rest[2] === '--' && rest[3] === 'forge') {
+    command = 'mise';
+    args = rest.slice(1);
+    forgeArgs = rest.slice(4);
+  } else {
+    throw new Error(
+      `Disallowed command "${rest[0]}": only "forge" or "mise exec -- forge" is allowed.`
+    );
+  }
+
+  for (const arg of forgeArgs) {
+    if (arg === '--ffi' || arg.startsWith('--ffi=')) {
+      throw new Error(`Flag "${arg}" is not allowed in forge commands.`);
+    }
+  }
+
+  return { command, args, env: envAssignments };
+}
+
+export function parseAndValidateForgeCommand(cmd: string): string[] {
+  const tokens = shellParse(cmd);
+  const parts: string[] = tokens.map(token => {
+    if (typeof token !== 'string') {
+      throw new Error(
+        'Invalid forge command: shell operators, globs, and comments are not allowed.'
+      );
+    }
+    return token;
+  });
+
+  extractAndValidateCommandDetails(parts);
+  return parts;
+}
+
 export class StateDiffClient {
   private readonly ledgerId: number;
   private readonly allowedDir: string;
@@ -126,76 +251,87 @@ export class StateDiffClient {
     // Validate workdir to prevent path traversal attacks
     const normalizedWorkdir = assertWithinDir(workdir, this.allowedDir);
 
-    const cmd = forgeCmdParts.join(' ');
-    console.log(`🔧 Running forge in ${normalizedWorkdir}: ${cmd}`);
-
     const { command, args, env: envAssignments } = this.extractCommandDetails(forgeCmdParts);
-    const spawnEnv = { ...process.env, ...envAssignments, RECORD_STATE_DIFF: 'true' };
 
-    const { stdout, stderr, code } = await this.runCommand(
-      command,
-      args,
-      normalizedWorkdir,
-      120000,
-      spawnEnv
-    );
-    if (code !== 0) {
-      throw new Error(
-        `StateDiffClient::simulate: forge command failed with exit code ${code}.\nStdout: ${stdout}\nStderr: ${stderr}`
-      );
+    const lockKey = resolveWorkdirLockKey(normalizedWorkdir);
+    if (activeSimulations.has(lockKey)) {
+      throw new SimulationInProgressError(lockKey);
     }
-
-    if (stderr) {
-      console.warn('⚠️ forge stderr:', stderr);
-    }
-
-    const client = createPublicClient({ transport: http(rpcUrl) });
-    const chainIdHex = (await client.request({ method: 'eth_chainId' })) as string;
-    const chainIdStr = BigInt(chainIdHex).toString();
-
-    const stateDiffPath = this.stateDiffFilePath(normalizedWorkdir);
-    const parsed = await this.readEncodedStateDiff(stateDiffPath);
+    activeSimulations.add(lockKey);
 
     try {
-      const { domainHash, messageHash } = this.getDomainAndMessageHashes(parsed.dataToSign);
-      const payload = this.decodeOverrides(parsed.overrides);
-      const decodedDiff = this.decodeStateDiff(parsed.stateDiff);
-      const decodedPreimages = this.decodePreimages(parsed.preimages);
-      const parentMap = this.buildParentMap(decodedPreimages);
-      const config = this.loadAndResolveConfig();
-      const diffsMap = this.buildDiffsMap(decodedDiff);
-      const balanceChanges = this.extractBalanceChanges(config, chainIdStr, decodedDiff);
+      const cmd = forgeCmdParts.join(' ');
+      console.log(`🔧 Running forge in ${normalizedWorkdir}: ${cmd}`);
 
-      const result = this.buildTaskConfig({
-        cmd,
-        rpcUrl,
-        parsed,
-        domainHash,
-        messageHash,
-        config,
-        chainIdStr,
-        payload,
-        diffs: Array.from(diffsMap.values()),
-        balanceChanges,
-        parentMap,
-      });
+      const spawnEnv = { ...process.env, ...envAssignments, RECORD_STATE_DIFF: 'true' };
 
-      console.log('✅ State-diff transformation completed');
-      return {
-        result,
-        forgeOutput: stdout,
-        safeTxTypedData: parsed.safeTx
-          ? buildSafeTxTypedData({
-              encodedSafeTx: parsed.safeTx,
-              safe: parsed.targetSafe,
-              chainId: chainIdStr,
-              domainHash,
-              messageHash,
-            })
-          : undefined,
-      };
+      const { stdout, stderr, code } = await this.runCommand(
+        command,
+        args,
+        normalizedWorkdir,
+        120000,
+        spawnEnv
+      );
+      if (code !== 0) {
+        throw new Error(
+          `StateDiffClient::simulate: forge command failed with exit code ${code}.\nStdout: ${stdout}\nStderr: ${stderr}`
+        );
+      }
+
+      if (stderr) {
+        console.warn('⚠️ forge stderr:', stderr);
+      }
+
+      const client = createPublicClient({ transport: http(rpcUrl) });
+      const chainIdHex = (await client.request({ method: 'eth_chainId' })) as string;
+      const chainIdStr = BigInt(chainIdHex).toString();
+
+      const stateDiffPath = this.stateDiffFilePath(normalizedWorkdir);
+      const parsed = await this.readEncodedStateDiff(stateDiffPath);
+
+      try {
+        const { domainHash, messageHash } = this.getDomainAndMessageHashes(parsed.dataToSign);
+        const payload = this.decodeOverrides(parsed.overrides);
+        const decodedDiff = this.decodeStateDiff(parsed.stateDiff);
+        const decodedPreimages = this.decodePreimages(parsed.preimages);
+        const parentMap = this.buildParentMap(decodedPreimages);
+        const config = this.loadAndResolveConfig();
+        const diffsMap = this.buildDiffsMap(decodedDiff);
+        const balanceChanges = this.extractBalanceChanges(config, chainIdStr, decodedDiff);
+
+        const result = this.buildTaskConfig({
+          cmd,
+          rpcUrl,
+          parsed,
+          domainHash,
+          messageHash,
+          config,
+          chainIdStr,
+          payload,
+          diffs: Array.from(diffsMap.values()),
+          balanceChanges,
+          parentMap,
+        });
+
+        console.log('✅ State-diff transformation completed');
+        return {
+          result,
+          forgeOutput: stdout,
+          safeTxTypedData: parsed.safeTx
+            ? buildSafeTxTypedData({
+                encodedSafeTx: parsed.safeTx,
+                safe: parsed.targetSafe,
+                chainId: chainIdStr,
+                domainHash,
+                messageHash,
+              })
+            : undefined,
+        };
+      } finally {
+        await this.deleteFile(stateDiffPath);
+      }
     } finally {
-      await this.deleteFile(stateDiffPath);
+      activeSimulations.delete(lockKey);
     }
   }
 
@@ -204,17 +340,60 @@ export class StateDiffClient {
     args: string[],
     cwd: string,
     timeoutMs: number,
-    env: NodeJS.ProcessEnv
+    env: NodeJS.ProcessEnv,
+    killGraceMs: number = RUN_COMMAND_KILL_GRACE_MS
   ): Promise<{ stdout: string; stderr: string; code: number | null }> {
-    return new Promise(resolve => {
+    return new Promise((resolve, reject) => {
       const child = spawn(command, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
       let stdout = '';
       let stderr = '';
-      const timeout = setTimeout(() => child.kill(), timeoutMs);
+      let settled = false;
+      let timedOut = false;
+      let killTimeout: NodeJS.Timeout | undefined;
+
+      const cleanup = () => {
+        clearTimeout(timeout);
+        if (killTimeout) clearTimeout(killTimeout);
+      };
+
+      const timeout = setTimeout(() => {
+        if (settled) return;
+        timedOut = true;
+        child.kill('SIGTERM');
+        killTimeout = setTimeout(() => {
+          if (!settled) {
+            child.kill('SIGKILL');
+          }
+        }, killGraceMs);
+        killTimeout.unref?.();
+      }, timeoutMs);
+
       child.stdout.on('data', d => (stdout += d.toString()));
       child.stderr.on('data', d => (stderr += d.toString()));
+
+      child.on('error', err => {
+        cleanup();
+        if (settled) return;
+        settled = true;
+        reject(
+          new Error(`StateDiffClient::runCommand: Failed to start "${command}": ${err.message}`, {
+            cause: err,
+          })
+        );
+      });
+
       child.on('close', code => {
-        clearTimeout(timeout);
+        cleanup();
+        if (settled) return;
+        settled = true;
+        if (timedOut) {
+          reject(
+            new Error(
+              `StateDiffClient::runCommand: Command "${command}" timed out after ${timeoutMs}ms.`
+            )
+          );
+          return;
+        }
         resolve({ stdout, stderr, code });
       });
     });
@@ -225,34 +404,7 @@ export class StateDiffClient {
     args: string[];
     env: Record<string, string>;
   } {
-    if (commandParts.length === 0) {
-      throw new Error('StateDiffClient::extractCommandDetails: No command provided to execute.');
-    }
-
-    const envAssignments: Record<string, string> = {};
-    let index = 0;
-
-    const assignmentRegex = /^[A-Za-z_][A-Za-z0-9_]*=/;
-
-    while (index < commandParts.length && assignmentRegex.test(commandParts[index])) {
-      const token = commandParts[index];
-      const eqIdx = token.indexOf('=');
-      const key = token.slice(0, eqIdx);
-      const value = token.slice(eqIdx + 1);
-      envAssignments[key] = value;
-      index += 1;
-    }
-
-    if (index >= commandParts.length) {
-      throw new Error(
-        'StateDiffClient::extractCommandDetails: Command missing after environment assignments.'
-      );
-    }
-
-    const command = commandParts[index];
-    const args = commandParts.slice(index + 1);
-
-    return { command, args, env: envAssignments };
+    return extractAndValidateCommandDetails(commandParts);
   }
 
   private stateDiffFilePath(workdir: string): string {
@@ -287,10 +439,14 @@ export class StateDiffClient {
 
   private getDomainAndMessageHashes(dataToSign: string): { domainHash: Hex; messageHash: Hex } {
     const v = dataToSign.trim();
-    if (!v.startsWith('0x')) throw new Error('dataToSign must be 0x-prefixed hex');
+    if (!v.startsWith('0x1901')) {
+      throw new Error('dataToSign must start with EIP-712 prefix 0x1901');
+    }
     const hex = v.slice(6);
-    if (hex.length !== 128) {
-      throw new Error(`expected 64 bytes (domain + message), got ${hex.length / 2} bytes`);
+    if (!/^[0-9a-fA-F]{128}$/.test(hex)) {
+      throw new Error(
+        `expected 64 bytes (128 hex chars) for domain and message hashes after 0x1901, got ${hex.length} chars`
+      );
     }
     const domainHash = ('0x' + hex.slice(0, 64)) as Hex;
     const messageHash = ('0x' + hex.slice(64, 128)) as Hex;
@@ -458,12 +614,14 @@ export class StateDiffClient {
   }
 
   private buildDiffsMap(
-    decoded: readonly Pick<VmSafeAccountAccess, 'storageAccesses'>[]
+    decoded: readonly Pick<VmSafeAccountAccess, 'storageAccesses' | 'reverted'>[]
   ): Map<string, AccountStorageDiff> {
     const diffs = new Map<string, AccountStorageDiff>();
     const observedSlotValues = new Map<string, Map<Hex, Hex>>();
     for (const d of decoded) {
+      if (d.reverted) continue;
       for (const a of d.storageAccesses) {
+        if (a.reverted) continue;
         const addr = a.account.toLowerCase();
         const slot = this.n(a.slot);
         let slotValues = observedSlotValues.get(addr);
@@ -588,7 +746,10 @@ export class StateDiffClient {
   private extractBalanceChanges(
     cfg: { contracts: Record<string, Record<string, ContractCfg>> },
     chainId: string,
-    decoded: readonly VmSafeAccountAccess[]
+    decoded: readonly Pick<
+      VmSafeAccountAccess,
+      'account' | 'kind' | 'oldBalance' | 'newBalance' | 'reverted'
+    >[]
   ): BalanceChange[] {
     const chainContracts = cfg.contracts[chainId] || {};
     type BalanceAccumulator = {
@@ -599,6 +760,7 @@ export class StateDiffClient {
     const accMap = new Map<string, BalanceAccumulator>();
 
     for (const access of decoded) {
+      if (access.reverted) continue;
       const delta = access.newBalance - access.oldBalance;
       if (delta === BigInt(0) || access.kind === 1) continue;
       const addr = access.account.toLowerCase();
