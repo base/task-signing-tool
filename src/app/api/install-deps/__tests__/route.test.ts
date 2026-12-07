@@ -70,6 +70,21 @@ describe('POST /api/install-deps', () => {
     expect(options).toEqual({ cwd: taskPath, timeout: 20 * 60 * 1000, env: process.env });
   });
 
+  it('runs make deps in the standby task directory for a standby operation', async () => {
+    const standbyId = 'delay-upgrade-activation';
+    const standbyTaskPath = path.join(fixtureRoot, 'standby', 'evm', 'tasks', standbyId);
+    await fs.mkdir(standbyTaskPath, { recursive: true });
+
+    const res = await POST(createRequest({ network: 'Mainnet', upgradeId: standbyId }));
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ success: true });
+    expect(mockExec).toHaveBeenCalledTimes(1);
+    const [command, options] = mockExec.mock.calls[0];
+    expect(command).toBe('make TASK_NETWORK=mainnet deps');
+    expect(options.cwd).toBe(standbyTaskPath);
+  });
+
   it.each([{}, { network: 'Zeronet' }, { upgradeId: UPGRADE_ID }])(
     'rejects missing required parameters %j before running make',
     async body => {
@@ -131,15 +146,24 @@ describe('POST /api/install-deps', () => {
     expect(await res.json()).toEqual({ error: 'Invalid validation profile' });
   });
 
-  it('rejects a missing Task folder before running make', async () => {
-    const res = await POST(createRequest({ network: 'Zeronet', upgradeId: 'missing-task' }));
+  it.each([
+    {
+      upgradeId: '2025-08-01-missing-task',
+      expectedPath: 'active/evm/tasks/2025-08-01-missing-task',
+    },
+    { upgradeId: 'missing-task', expectedPath: 'standby/evm/tasks/missing-task' },
+  ])(
+    'rejects a missing Task folder ($upgradeId) before running make',
+    async ({ upgradeId, expectedPath }) => {
+      const res = await POST(createRequest({ network: 'Zeronet', upgradeId }));
 
-    expect(res.status).toBe(404);
-    expect(await res.json()).toEqual({
-      error: 'Task folder not found: active/evm/tasks/missing-task',
-    });
-    expect(mockExec).not.toHaveBeenCalled();
-  });
+      expect(res.status).toBe(404);
+      expect(await res.json()).toEqual({
+        error: `Task folder not found: ${expectedPath}`,
+      });
+      expect(mockExec).not.toHaveBeenCalled();
+    }
+  );
 
   it('rejects a Task folder symlink outside the catalog root before running make', async () => {
     const outside = path.join(tempDir, 'outside');
