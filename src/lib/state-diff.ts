@@ -18,7 +18,7 @@ import { buildSafeTxTypedData, type SafeTxTypedData } from './safe-typed-data';
 
 type ParsedInput = {
   targetSafe: string;
-  dataToSign: string; // concatenated 0x + domain(32B) + message(32B)
+  dataToSign: string; // EIP-712 0x1901 + domain(32B) + message(32B)
   stateDiff: string; // hex-encoded ABI tuple[]
   preimages: string; // hex-encoded ABI tuple[]
   overrides: string; // hex-encoded ABI tuple
@@ -287,10 +287,17 @@ export class StateDiffClient {
 
   private getDomainAndMessageHashes(dataToSign: string): { domainHash: Hex; messageHash: Hex } {
     const v = dataToSign.trim();
-    if (!v.startsWith('0x')) throw new Error('dataToSign must be 0x-prefixed hex');
+    if (!v.startsWith('0x1901')) {
+      throw new Error('dataToSign must start with EIP-712 prefix 0x1901');
+    }
     const hex = v.slice(6);
     if (hex.length !== 128) {
-      throw new Error(`expected 64 bytes (domain + message), got ${hex.length / 2} bytes`);
+      throw new Error(
+        `expected 64 bytes (128 hex chars) for domain and message hashes after 0x1901, got ${hex.length} chars`
+      );
+    }
+    if (!/^[0-9a-fA-F]{128}$/.test(hex)) {
+      throw new Error('dataToSign contains non-hex characters after 0x1901');
     }
     const domainHash = ('0x' + hex.slice(0, 64)) as Hex;
     const messageHash = ('0x' + hex.slice(64, 128)) as Hex;
@@ -458,12 +465,14 @@ export class StateDiffClient {
   }
 
   private buildDiffsMap(
-    decoded: readonly Pick<VmSafeAccountAccess, 'storageAccesses'>[]
+    decoded: readonly Pick<VmSafeAccountAccess, 'storageAccesses' | 'reverted'>[]
   ): Map<string, AccountStorageDiff> {
     const diffs = new Map<string, AccountStorageDiff>();
     const observedSlotValues = new Map<string, Map<Hex, Hex>>();
     for (const d of decoded) {
+      if (d.reverted) continue;
       for (const a of d.storageAccesses) {
+        if (a.reverted) continue;
         const addr = a.account.toLowerCase();
         const slot = this.n(a.slot);
         let slotValues = observedSlotValues.get(addr);
@@ -588,7 +597,10 @@ export class StateDiffClient {
   private extractBalanceChanges(
     cfg: { contracts: Record<string, Record<string, ContractCfg>> },
     chainId: string,
-    decoded: readonly VmSafeAccountAccess[]
+    decoded: readonly Pick<
+      VmSafeAccountAccess,
+      'account' | 'kind' | 'oldBalance' | 'newBalance' | 'reverted'
+    >[]
   ): BalanceChange[] {
     const chainContracts = cfg.contracts[chainId] || {};
     type BalanceAccumulator = {
@@ -599,6 +611,7 @@ export class StateDiffClient {
     const accMap = new Map<string, BalanceAccumulator>();
 
     for (const access of decoded) {
+      if (access.reverted) continue;
       const delta = access.newBalance - access.oldBalance;
       if (delta === BigInt(0) || access.kind === 1) continue;
       const addr = access.account.toLowerCase();

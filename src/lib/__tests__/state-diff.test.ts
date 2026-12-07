@@ -179,6 +179,7 @@ describe('state diff descriptions', () => {
     const diffs = Array.from(
       client['buildDiffsMap']([
         {
+          reverted: false,
           storageAccesses: [
             {
               account: address,
@@ -245,5 +246,139 @@ describe('collectMappingKeys', () => {
     ]);
 
     expect(keys).toEqual([repeated]);
+  });
+});
+
+describe('reverted access filtering', () => {
+  const address = '0x0000000000000000000000000000000000000001';
+  const otherAddress = '0x0000000000000000000000000000000000000002';
+
+  it('skips reverted account and storage accesses in buildDiffsMap without polluting slotValues', () => {
+    const client = new StateDiffClient();
+    const diffs = client['buildDiffsMap']([
+      {
+        reverted: false,
+        storageAccesses: [
+          {
+            account: address,
+            slot: slot(1),
+            isWrite: false,
+            previousValue: slot(13),
+            newValue: slot(13),
+            reverted: false,
+          },
+          {
+            account: address,
+            slot: offsetSlot(TIMESTAMPS_BASE, 3),
+            isWrite: true,
+            previousValue: slot(0),
+            newValue: slot(1),
+            reverted: false,
+          },
+          {
+            account: address,
+            slot: slot(1),
+            isWrite: true,
+            previousValue: slot(13),
+            newValue: slot(99),
+            reverted: true,
+          },
+          {
+            account: address,
+            slot: slot(5),
+            isWrite: true,
+            previousValue: slot(0),
+            newValue: slot(42),
+            reverted: true,
+          },
+        ],
+      },
+      {
+        reverted: true,
+        storageAccesses: [
+          {
+            account: address,
+            slot: slot(1),
+            isWrite: true,
+            previousValue: slot(13),
+            newValue: slot(200),
+            reverted: false,
+          },
+          {
+            account: otherAddress,
+            slot: slot(7),
+            isWrite: true,
+            previousValue: slot(0),
+            newValue: slot(9),
+            reverted: false,
+          },
+        ],
+      },
+    ]);
+
+    expect(Array.from(diffs.keys())).toEqual([address]);
+    const accountDiff = diffs.get(address);
+    expect(Array.from(accountDiff!.storageDiffs.keys())).toEqual([offsetSlot(TIMESTAMPS_BASE, 3)]);
+    expect(accountDiff!.slotValues.get(slot(1))).toBe(slot(13));
+  });
+
+  it('skips reverted account accesses in extractBalanceChanges', () => {
+    const client = new StateDiffClient();
+    const changes = client['extractBalanceChanges']({ contracts: {} }, '1', [
+      {
+        account: address,
+        kind: 0,
+        oldBalance: BigInt(100),
+        newBalance: BigInt(150),
+        reverted: false,
+      },
+      {
+        account: address,
+        kind: 0,
+        oldBalance: BigInt(150),
+        newBalance: BigInt(0),
+        reverted: true,
+      },
+      {
+        account: otherAddress,
+        kind: 0,
+        oldBalance: BigInt(500),
+        newBalance: BigInt(1000),
+        reverted: true,
+      },
+    ]);
+
+    expect(changes).toHaveLength(1);
+    expect(changes[0]).toMatchObject({
+      address: '0x0000000000000000000000000000000000000001',
+      before: slot(100),
+      after: slot(150),
+    });
+  });
+});
+
+describe('getDomainAndMessageHashes', () => {
+  const client = new StateDiffClient();
+  const domain = 'a1'.repeat(32);
+  const message = 'B2'.repeat(32);
+
+  it('parses a valid 0x1901-prefixed EIP-712 payload', () => {
+    expect(client['getDomainAndMessageHashes'](`  0x1901${domain}${message}\n`)).toEqual({
+      domainHash: `0x${domain}`,
+      messageHash: `0x${message}`,
+    });
+  });
+
+  it.each([
+    ['wrong version byte', `0x1900${domain}${message}`, /0x1901/],
+    ['arbitrary 0x prefix', `0xdead${domain}${message}`, /0x1901/],
+    ['missing 0x1901 prefix', `0x${domain}${message}`, /0x1901/],
+    ['missing 0x', `1901${domain}${message}`, /0x1901/],
+    ['too short', `0x1901${domain}${'b'.repeat(62)}`, /got 126 chars/],
+    ['too long', `0x1901${domain}${message}00`, /got 130 chars/],
+    ['non-hex characters', `0x1901${'g'.repeat(128)}`, /non-hex/],
+    ['embedded whitespace', `0x1901${domain} ${message.slice(1)}`, /non-hex/],
+  ])('rejects malformed dataToSign (%s)', (_label, input, pattern) => {
+    expect(() => client['getDomainAndMessageHashes'](input)).toThrow(pattern);
   });
 });
