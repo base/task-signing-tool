@@ -3,6 +3,7 @@ import { TASK_ORIGIN_COMMON_NAMES, TASK_ORIGIN_SIGNATURE_FILE_NAMES } from './co
 import { defaultTaskCatalog } from './task-catalog';
 import type { SafeTxTypedData } from './safe-typed-data';
 import { StateDiffClient } from './state-diff';
+import { createAbortError } from './abort';
 import { verifyTaskOrigin } from './task-origin-validate';
 import {
   BalanceChange,
@@ -23,6 +24,7 @@ export type ValidationServiceOpts = {
   upgradeId: string;
   network: NetworkType;
   taskConfigFileName: string;
+  signal?: AbortSignal;
 };
 
 function getExpectedData(parsedConfig: TaskConfig): {
@@ -42,7 +44,8 @@ function getExpectedData(parsedConfig: TaskConfig): {
 async function runStateDiffSimulation(
   scriptPath: string,
   cfg: TaskConfig,
-  stateDiffClient: StateDiffClient
+  stateDiffClient: StateDiffClient,
+  signal?: AbortSignal
 ): Promise<{
   stateOverrides: StateOverride[];
   stateChanges: StateChange[];
@@ -50,30 +53,30 @@ async function runStateDiffSimulation(
   domainAndMessageHashes: ExpectedHashes;
   safeTxTypedData?: SafeTxTypedData;
 }> {
-  try {
-    console.log('Running state-diff simulation...');
-    const forgeCmd = cfg.cmd.trim().split(/\s+/);
-    const stateDiffResult = await stateDiffClient.simulate(cfg.rpcUrl, forgeCmd, scriptPath);
+  console.log('Running state-diff simulation...');
+  const forgeCmd = cfg.cmd.trim().split(/\s+/);
+  const stateDiffResult = await stateDiffClient.simulate(
+    cfg.rpcUrl,
+    forgeCmd,
+    scriptPath,
+    signal ? { signal } : undefined
+  );
 
-    console.log(
-      `✅ State-diff simulation completed: ${
-        stateDiffResult.result.stateOverrides.length
-      } state overrides, ${stateDiffResult.result.stateChanges.length} state changes, ${
-        stateDiffResult.result.balanceChanges?.length ?? 0
-      } balance changes found`
-    );
+  console.log(
+    `✅ State-diff simulation completed: ${
+      stateDiffResult.result.stateOverrides.length
+    } state overrides, ${stateDiffResult.result.stateChanges.length} state changes, ${
+      stateDiffResult.result.balanceChanges?.length ?? 0
+    } balance changes found`
+  );
 
-    return {
-      stateOverrides: stateDiffResult.result.stateOverrides,
-      stateChanges: stateDiffResult.result.stateChanges,
-      balanceChanges: stateDiffResult.result.balanceChanges ?? [],
-      domainAndMessageHashes: stateDiffResult.result.expectedDomainAndMessageHashes,
-      safeTxTypedData: stateDiffResult.safeTxTypedData,
-    };
-  } catch (error) {
-    console.error('❌ State-diff simulation failed:', error);
-    throw error;
-  }
+  return {
+    stateOverrides: stateDiffResult.result.stateOverrides,
+    stateChanges: stateDiffResult.result.stateChanges,
+    balanceChanges: stateDiffResult.result.balanceChanges ?? [],
+    domainAndMessageHashes: stateDiffResult.result.expectedDomainAndMessageHashes,
+    safeTxTypedData: stateDiffResult.safeTxTypedData,
+  };
 }
 
 async function validateSigner(
@@ -158,6 +161,9 @@ async function runTaskOriginValidation(
  */
 export async function validateUpgrade(opts: ValidationServiceOpts): Promise<ValidationData> {
   console.log(`🚀 Starting validation for ${opts.upgradeId} on ${opts.network}`);
+  if (opts.signal?.aborted) {
+    throw createAbortError('ValidationService::validateUpgrade: validation was aborted.');
+  }
 
   const catalog = defaultTaskCatalog();
   const cfg = catalog.loadProfile(opts.upgradeId, opts.network, opts.taskConfigFileName);
@@ -211,7 +217,7 @@ export async function validateUpgrade(opts: ValidationServiceOpts): Promise<Vali
 
   // Run the task simulation
   const expected = getExpectedData(cfg);
-  const actual = await runStateDiffSimulation(evmDir, cfg, stateDiffClient);
+  const actual = await runStateDiffSimulation(evmDir, cfg, stateDiffClient, opts.signal);
 
   return {
     ledgerId: cfg.ledgerId,

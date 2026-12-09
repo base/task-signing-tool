@@ -1,4 +1,5 @@
 import { StateDiffClient } from '@/lib/state-diff';
+import { runWithShutdownSignals } from '@/lib/shutdown-signals';
 import { L2GasEstimator } from '@/lib/l2-gas-estimator';
 import { writeFileSync, mkdirSync } from 'fs';
 import path from 'path';
@@ -124,7 +125,15 @@ async function main() {
   }
 
   const sdc = new StateDiffClient(ledgerId, workdir);
-  const { result, forgeOutput } = await sdc.simulate(rpcUrl, forgeCmdParts, workdir);
+  const sim = await runWithShutdownSignals(signal =>
+    sdc.simulate(rpcUrl, forgeCmdParts, workdir, { signal })
+  );
+  if (sim.aborted) {
+    console.error(`Aborted by ${sim.signal}`);
+    process.exitCode = sim.exitCode;
+    return;
+  }
+  const { result, forgeOutput } = sim.value;
 
   // Optionally estimate L2 gas for deposit transactions
   let resultWithL2Gas = result;

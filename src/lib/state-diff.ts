@@ -1,4 +1,3 @@
-import { spawn } from 'child_process';
 import { promises as fs } from 'fs';
 import path from 'path';
 import {
@@ -13,8 +12,32 @@ import {
 } from 'viem';
 import { BalanceChange, StateChange, StateOverride, TaskConfig } from './types/index';
 import contractsCfg from './config/contracts.json';
-import { assertWithinDir } from './path-validation';
+import { createAbortError } from './abort';
+import { assertRealPathWithinDir } from './path-validation';
 import { buildSafeTxTypedData, type SafeTxTypedData } from './safe-typed-data';
+import { runCommand as runSubprocess, tailOutput, type RunCommandResult } from './subprocess';
+
+const activeSimulationsKey = Symbol.for('task-signing-tool.activeSimulations');
+const activeSimulations: Set<string> = ((globalThis as Record<symbol, Set<string> | undefined>)[
+  activeSimulationsKey
+] ??= new Set());
+
+const simulationInProgressSymbol = Symbol.for('task-signing-tool.SimulationInProgressError');
+
+export class SimulationInProgressError extends Error {
+  readonly [simulationInProgressSymbol] = true;
+
+  constructor() {
+    super('A state-diff simulation is already in progress for this workspace');
+    this.name = 'SimulationInProgressError';
+  }
+
+  static [Symbol.hasInstance](instance: unknown): boolean {
+    return (
+      typeof instance === 'object' && instance !== null && simulationInProgressSymbol in instance
+    );
+  }
+}
 
 type ParsedInput = {
   targetSafe: string;
@@ -104,6 +127,9 @@ export type SlotResolutionCtx = {
   slotValues?: Map<Hex, Hex>;
 };
 
+const FORGE_TIMEOUT_MS = 120_000;
+const RPC_TIMEOUT_MS = 10_000;
+
 export class StateDiffClient {
   private readonly ledgerId: number;
   private readonly allowedDir: string;
@@ -117,46 +143,68 @@ export class StateDiffClient {
   async simulate(
     rpcUrl: string,
     forgeCmdParts: string[],
-    workdir: string
+    workdir: string,
+    options?: { signal?: AbortSignal }
   ): Promise<{
     result: TaskConfig;
     forgeOutput: string;
     safeTxTypedData?: SafeTxTypedData;
   }> {
-    // Validate workdir to prevent path traversal attacks
-    const normalizedWorkdir = assertWithinDir(workdir, this.allowedDir);
-
-    const cmd = forgeCmdParts.join(' ');
-    console.log(`🔧 Running forge in ${normalizedWorkdir}: ${cmd}`);
-
+    // Validate workdir (including resolved symlinks) to prevent path traversal attacks
+    const realWorkdir = await assertRealPathWithinDir(workdir, this.allowedDir);
     const { command, args, env: envAssignments } = this.extractCommandDetails(forgeCmdParts);
-    const spawnEnv = { ...process.env, ...envAssignments, RECORD_STATE_DIFF: 'true' };
+    const stateDiffPath = this.stateDiffFilePath(realWorkdir);
 
-    const { stdout, stderr, code } = await this.runCommand(
-      command,
-      args,
-      normalizedWorkdir,
-      120000,
-      spawnEnv
-    );
-    if (code !== 0) {
-      throw new Error(
-        `StateDiffClient::simulate: forge command failed with exit code ${code}.\nStdout: ${stdout}\nStderr: ${stderr}`
-      );
+    if (options?.signal?.aborted) {
+      throw createAbortError('StateDiffClient::simulate: simulation was aborted.');
     }
 
-    if (stderr) {
-      console.warn('⚠️ forge stderr:', stderr);
+    if (activeSimulations.has(realWorkdir)) {
+      throw new SimulationInProgressError();
     }
-
-    const client = createPublicClient({ transport: http(rpcUrl) });
-    const chainIdHex = (await client.request({ method: 'eth_chainId' })) as string;
-    const chainIdStr = BigInt(chainIdHex).toString();
-
-    const stateDiffPath = this.stateDiffFilePath(normalizedWorkdir);
-    const parsed = await this.readEncodedStateDiff(stateDiffPath);
-
+    activeSimulations.add(realWorkdir);
+    let shouldCleanup = false;
     try {
+      await this.deleteFile(stateDiffPath);
+      shouldCleanup = true;
+
+      const cmd = forgeCmdParts.join(' ');
+      console.log(`🔧 Running forge in ${realWorkdir}: ${cmd}`);
+
+      const spawnEnv = { ...process.env, ...envAssignments, RECORD_STATE_DIFF: 'true' };
+
+      const { stdout, stderr, stdoutTruncated, code, signal } = await this.runCommand(
+        command,
+        args,
+        realWorkdir,
+        FORGE_TIMEOUT_MS,
+        spawnEnv,
+        options?.signal
+      );
+      if (code !== 0) {
+        const reason = signal ? `terminated by signal ${signal}` : `failed with exit code ${code}`;
+        throw new Error(
+          `StateDiffClient::simulate: forge command ${reason}.\nStdout: ${tailOutput(stdout)}\nStderr: ${tailOutput(stderr)}`
+        );
+      }
+
+      if (stdoutTruncated) {
+        console.warn(
+          '⚠️ forge stdout exceeded buffer limit and was truncated; early output was dropped.'
+        );
+      }
+
+      if (stderr) {
+        console.warn('⚠️ forge stderr:', tailOutput(stderr));
+      }
+
+      if (options?.signal?.aborted) {
+        throw createAbortError('StateDiffClient::simulate: simulation was aborted.');
+      }
+
+      const chainIdStr = await this.fetchChainId(rpcUrl, options?.signal);
+
+      const parsed = await this.readEncodedStateDiff(stateDiffPath);
       const { domainHash, messageHash } = this.getDomainAndMessageHashes(parsed.dataToSign);
       const payload = this.decodeOverrides(parsed.overrides);
       const decodedDiff = this.decodeStateDiff(parsed.stateDiff);
@@ -181,7 +229,7 @@ export class StateDiffClient {
       });
 
       console.log('✅ State-diff transformation completed');
-      return {
+      const simResult = {
         result,
         forgeOutput: stdout,
         safeTxTypedData: parsed.safeTx
@@ -194,8 +242,20 @@ export class StateDiffClient {
             })
           : undefined,
       };
-    } finally {
+      shouldCleanup = false;
       await this.deleteFile(stateDiffPath);
+      return simResult;
+    } catch (err) {
+      if (shouldCleanup) {
+        try {
+          await this.deleteFile(stateDiffPath);
+        } catch (cleanupErr) {
+          console.warn('⚠️ Cleanup failed after simulation error:', cleanupErr);
+        }
+      }
+      throw err;
+    } finally {
+      activeSimulations.delete(realWorkdir);
     }
   }
 
@@ -204,20 +264,36 @@ export class StateDiffClient {
     args: string[],
     cwd: string,
     timeoutMs: number,
-    env: NodeJS.ProcessEnv
-  ): Promise<{ stdout: string; stderr: string; code: number | null }> {
-    return new Promise(resolve => {
-      const child = spawn(command, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
-      let stdout = '';
-      let stderr = '';
-      const timeout = setTimeout(() => child.kill(), timeoutMs);
-      child.stdout.on('data', d => (stdout += d.toString()));
-      child.stderr.on('data', d => (stderr += d.toString()));
-      child.on('close', code => {
-        clearTimeout(timeout);
-        resolve({ stdout, stderr, code });
-      });
-    });
+    env: NodeJS.ProcessEnv,
+    signal?: AbortSignal
+  ): Promise<RunCommandResult> {
+    return runSubprocess({ command, args, cwd, timeoutMs, env, signal });
+  }
+
+  private async fetchChainId(rpcUrl: string, signal?: AbortSignal): Promise<string> {
+    // Disable viem's internal timer and drive timeout + caller cancellation through one signal
+    // because viem's HTTP transport replaces its internal timeout signal when a caller signal is
+    // provided.
+    const rpcTimeoutSignal = AbortSignal.timeout(RPC_TIMEOUT_MS);
+    const rpcSignal = signal ? AbortSignal.any([signal, rpcTimeoutSignal]) : rpcTimeoutSignal;
+    const client = createPublicClient({ transport: http(rpcUrl, { timeout: 0 }) });
+    try {
+      const chainIdHex = (await client.request(
+        { method: 'eth_chainId' },
+        { signal: rpcSignal }
+      )) as string;
+      return BigInt(chainIdHex).toString();
+    } catch (err) {
+      if (signal?.aborted) {
+        throw createAbortError('StateDiffClient::simulate: simulation was aborted.');
+      }
+      if (rpcTimeoutSignal.aborted) {
+        throw new Error(
+          `StateDiffClient::simulate: eth_chainId RPC timed out after ${RPC_TIMEOUT_MS}ms.`
+        );
+      }
+      throw err;
+    }
   }
 
   private extractCommandDetails(commandParts: string[]): {
@@ -256,10 +332,7 @@ export class StateDiffClient {
   }
 
   private stateDiffFilePath(workdir: string): string {
-    const normalizedWorkdir = path.resolve(workdir);
-    const filePath = path.resolve(normalizedWorkdir, 'stateDiff.json');
-    assertWithinDir(filePath, normalizedWorkdir);
-    return filePath;
+    return path.join(path.resolve(workdir), 'stateDiff.json');
   }
 
   private async readEncodedStateDiff(filePath: string): Promise<ParsedInput> {
@@ -267,7 +340,7 @@ export class StateDiffClient {
       const raw = await fs.readFile(filePath, 'utf-8');
       return JSON.parse(raw) as ParsedInput;
     } catch (err: unknown) {
-      if (err instanceof Error && 'code' in err && err.code === 'ENOENT') {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
         throw new Error(`stateDiff.json not found at ${filePath}`);
       }
       throw err;
@@ -278,7 +351,7 @@ export class StateDiffClient {
     try {
       await fs.unlink(filePath);
     } catch (err: unknown) {
-      if (err instanceof Error && 'code' in err && err.code === 'ENOENT') {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
         return;
       }
       throw new Error(`Failed to delete stateDiff.json at ${filePath}: ${String(err)}`);

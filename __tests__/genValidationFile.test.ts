@@ -1,0 +1,142 @@
+import { describe, expect, it } from '@jest/globals';
+import { spawn } from 'child_process';
+import { promises as fs } from 'fs';
+import os from 'os';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { waitForFile, waitForPidFile, waitForProcessExit } from '@/lib/__tests__/process-helpers';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const GEN_VALIDATION_SCRIPT = path.resolve(__dirname, '../scripts/genValidationFile.ts');
+
+describe('genValidationFile CLI signal handling', () => {
+  it('gracefully aborts forge on SIGINT, cleans up stateDiff.json, and exits 130', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'gen-val-sigint-'));
+    const workdir = path.join(tmpRoot, 'evm');
+    const pidFile = path.join(tmpRoot, 'grandchild.pid');
+    const stateDiffFile = path.join(workdir, 'stateDiff.json');
+    await fs.mkdir(workdir, { recursive: true });
+
+    let grandchildPid: number | undefined;
+    const forgeCmd = `/bin/sh -c 'printf "{}" > stateDiff.json; sleep 60 & echo $! > "$PID_FILE.tmp" && mv "$PID_FILE.tmp" "$PID_FILE"; wait'`;
+    const cli = spawn(
+      'node',
+      [
+        '--import',
+        'tsx',
+        GEN_VALIDATION_SCRIPT,
+        '--rpc-url',
+        'http://127.0.0.1:8545',
+        '--workdir',
+        workdir,
+        '--forge-cmd',
+        forgeCmd,
+      ],
+      { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, PID_FILE: pidFile } }
+    );
+
+    let stderr = '';
+    cli.stderr.setEncoding('utf8');
+    cli.stderr.on('data', (chunk: string) => {
+      stderr += chunk;
+    });
+
+    try {
+      grandchildPid = await waitForPidFile(pidFile);
+      cli.kill('SIGINT');
+
+      const exit = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+        resolve => cli.once('close', (code, signal) => resolve({ code, signal }))
+      );
+
+      expect(exit).toEqual({ code: 128 + os.constants.signals.SIGINT, signal: null });
+      expect(stderr).toContain('Aborted by SIGINT');
+      await expect(fs.access(stateDiffFile)).rejects.toThrow();
+      await expect(waitForProcessExit(grandchildPid)).resolves.toBe(true);
+    } finally {
+      cli.kill('SIGKILL');
+      if (grandchildPid) {
+        try {
+          process.kill(grandchildPid, 'SIGKILL');
+        } catch {
+          // Already terminated.
+        }
+      }
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('force-exits on repeat SIGINT and SIGKILLs the detached forge process group via exit listener', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'gen-val-repeat-sigint-'));
+    const workdir = path.join(tmpRoot, 'evm');
+    const pidFile = path.join(tmpRoot, 'grandchild.pid');
+    const termFile = path.join(tmpRoot, 'term.seen');
+    const scriptFile = path.join(tmpRoot, 'hang.cjs');
+    await fs.mkdir(workdir, { recursive: true });
+    // Record receipt of SIGTERM from the first SIGINT while keeping both child and grandchild alive
+    // inside the 5s killGraceMs window so the second SIGINT fires deterministically.
+    await fs.writeFile(
+      scriptFile,
+      [
+        "const fs = require('fs');",
+        "const { spawn } = require('child_process');",
+        "process.on('SIGTERM', () => {",
+        "  fs.writeFileSync(process.env.TERM_FILE + '.tmp', '1');",
+        "  fs.renameSync(process.env.TERM_FILE + '.tmp', process.env.TERM_FILE);",
+        '});',
+        `const child = spawn(process.execPath, ['-e', 'process.on("SIGTERM", () => {}); setInterval(() => {}, 60000)']);`,
+        "fs.writeFileSync(process.env.PID_FILE + '.tmp', String(child.pid));",
+        "fs.renameSync(process.env.PID_FILE + '.tmp', process.env.PID_FILE);",
+        'setInterval(() => {}, 60000);',
+      ].join('\n')
+    );
+
+    let grandchildPid: number | undefined;
+    const cli = spawn(
+      'node',
+      [
+        '--import',
+        'tsx',
+        GEN_VALIDATION_SCRIPT,
+        '--rpc-url',
+        'http://127.0.0.1:8545',
+        '--workdir',
+        workdir,
+        '--forge-cmd',
+        `node "${scriptFile}"`,
+      ],
+      {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...process.env, PID_FILE: pidFile, TERM_FILE: termFile },
+      }
+    );
+
+    try {
+      grandchildPid = await waitForPidFile(pidFile);
+      cli.kill('SIGINT');
+      await waitForFile(termFile);
+
+      const secondSignalAt = Date.now();
+      cli.kill('SIGINT');
+
+      const exit = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+        resolve => cli.once('close', (code, signal) => resolve({ code, signal }))
+      );
+
+      expect(exit).toEqual({ code: 128 + os.constants.signals.SIGINT, signal: null });
+      // Exited immediately via process.exit instead of waiting for the 5s SIGKILL grace timeout.
+      expect(Date.now() - secondSignalAt).toBeLessThan(4000);
+      await expect(waitForProcessExit(grandchildPid)).resolves.toBe(true);
+    } finally {
+      cli.kill('SIGKILL');
+      if (grandchildPid) {
+        try {
+          process.kill(grandchildPid, 'SIGKILL');
+        } catch {
+          // Already terminated.
+        }
+      }
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+});

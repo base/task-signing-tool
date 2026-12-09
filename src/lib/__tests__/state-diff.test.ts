@@ -1,4 +1,8 @@
-import { describe, expect, it } from '@jest/globals';
+import { describe, expect, it, jest } from '@jest/globals';
+import { promises as fs } from 'fs';
+import http from 'http';
+import os from 'os';
+import path from 'path';
 import { Address, Hex } from 'viem';
 import {
   addressMappingSlot,
@@ -7,8 +11,12 @@ import {
   ContractCfg,
   resolveSlot,
   SlotCfg,
+  SimulationInProgressError,
   StateDiffClient,
 } from '../state-diff';
+import { isAbortError } from '../abort';
+import type { RunCommandResult } from '../subprocess';
+import { waitForFile } from './process-helpers';
 
 const slot = (n: number): Hex => `0x${n.toString(16).padStart(64, '0')}` as Hex;
 
@@ -380,5 +388,403 @@ describe('getDomainAndMessageHashes', () => {
     ['embedded whitespace', `0x1901${domain} ${message.slice(1)}`, /non-hex/],
   ])('rejects malformed dataToSign (%s)', (_label, input, pattern) => {
     expect(() => client['getDomainAndMessageHashes'](input)).toThrow(pattern);
+  });
+});
+
+describe('StateDiffClient.simulate locking, containment, and cleanup', () => {
+  const spyRunCommand = (client: StateDiffClient) =>
+    jest.spyOn(client as unknown as { runCommand: () => Promise<RunCommandResult> }, 'runCommand');
+
+  const mockResult = (overrides: Partial<RunCommandResult> = {}): RunCommandResult => ({
+    stdout: '',
+    stderr: '',
+    stdoutTruncated: false,
+    stderrTruncated: false,
+    code: 1,
+    signal: null,
+    ...overrides,
+  });
+
+  it('rejects symlinks whose resolved target escapes allowedDir', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'state-diff-symlink-'));
+    const allowedDir = path.join(tmpRoot, 'allowed');
+    const outsideDir = path.join(tmpRoot, 'outside');
+    const escapeLink = path.join(allowedDir, 'escape');
+    await fs.mkdir(allowedDir, { recursive: true });
+    await fs.mkdir(outsideDir, { recursive: true });
+    await fs.symlink(outsideDir, escapeLink);
+
+    const client = new StateDiffClient(0, allowedDir);
+    try {
+      await expect(
+        client.simulate('http://127.0.0.1:8545', ['forge', 'script', 'A'], escapeLink)
+      ).rejects.toThrow(/Path traversal detected/);
+    } finally {
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects overlapping simulations on the same resolved workdir and symlink without leaking paths', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'state-diff-lock-'));
+    const evmDir = path.join(tmpRoot, 'evm');
+    const otherDir = path.join(tmpRoot, 'other-evm');
+    const symlinkDir = path.join(tmpRoot, 'evm-link');
+    await fs.mkdir(evmDir, { recursive: true });
+    await fs.mkdir(otherDir, { recursive: true });
+    await fs.symlink(evmDir, symlinkDir);
+
+    let markEntered!: () => void;
+    const firstEntered = new Promise<void>(resolve => {
+      markEntered = resolve;
+    });
+    let releaseFirst!: () => void;
+    const firstBlocked = new Promise<void>(resolve => {
+      releaseFirst = resolve;
+    });
+
+    const clientA = new StateDiffClient(0, tmpRoot);
+    const clientB = new StateDiffClient(0, tmpRoot);
+    const spyA = spyRunCommand(clientA).mockImplementation(async () => {
+      markEntered();
+      await firstBlocked;
+      return mockResult({ stderr: 'boom' });
+    });
+    const spyB = spyRunCommand(clientB).mockResolvedValue(mockResult({ stderr: 'boom' }));
+
+    try {
+      const firstRun = clientA.simulate('http://127.0.0.1:8545', ['forge', 'script', 'A'], evmDir);
+      await firstEntered;
+
+      let caught: unknown;
+      try {
+        await clientB.simulate('http://127.0.0.1:8545', ['forge', 'script', 'B'], evmDir);
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(SimulationInProgressError);
+      expect((caught as Error).message).not.toContain(tmpRoot);
+      const crossRealmError = Object.assign(new Error('in progress'), {
+        [Symbol.for('task-signing-tool.SimulationInProgressError')]: true,
+      });
+      expect(crossRealmError).toBeInstanceOf(SimulationInProgressError);
+
+      await expect(
+        clientB.simulate('http://127.0.0.1:8545', ['forge', 'script', 'B'], symlinkDir)
+      ).rejects.toBeInstanceOf(SimulationInProgressError);
+
+      // Distinct workdir is not blocked.
+      await expect(
+        clientB.simulate('http://127.0.0.1:8545', ['forge', 'script', 'C'], otherDir)
+      ).rejects.toThrow(/exit code 1/);
+
+      releaseFirst();
+      await expect(firstRun).rejects.toThrow(/exit code 1/);
+
+      // Lock is released, so a subsequent run enters cleanly.
+      await expect(
+        clientB.simulate('http://127.0.0.1:8545', ['forge', 'script', 'B'], evmDir)
+      ).rejects.toThrow(/exit code 1/);
+      expect(spyA).toHaveBeenCalledTimes(1);
+      expect(spyB).toHaveBeenCalledTimes(2);
+    } finally {
+      spyA.mockRestore();
+      spyB.mockRestore();
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('reports signal termination clearly when forge is killed by a signal', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'state-diff-signal-'));
+    const evmDir = path.join(tmpRoot, 'evm');
+    await fs.mkdir(evmDir, { recursive: true });
+    const client = new StateDiffClient(0, tmpRoot);
+    const spy = spyRunCommand(client).mockResolvedValue(
+      mockResult({ stderr: 'interrupted', code: null, signal: 'SIGTERM' })
+    );
+
+    try {
+      await expect(
+        client.simulate('http://127.0.0.1:8545', ['forge', 'script', 'A'], evmDir)
+      ).rejects.toThrow(/terminated by signal SIGTERM/);
+    } finally {
+      spy.mockRestore();
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('truncates oversized stdout and stderr on non-zero forge exit', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'state-diff-truncate-'));
+    const evmDir = path.join(tmpRoot, 'evm');
+    await fs.mkdir(evmDir, { recursive: true });
+    const client = new StateDiffClient(0, tmpRoot);
+    const spy = spyRunCommand(client).mockResolvedValue(
+      mockResult({
+        stdout: `${'a'.repeat(3000)}STDOUT_TAIL`,
+        stderr: `${'b'.repeat(3000)}STDERR_TAIL`,
+      })
+    );
+
+    try {
+      let caught: unknown;
+      try {
+        await client.simulate('http://127.0.0.1:8545', ['forge', 'script', 'A'], evmDir);
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(Error);
+      const message = (caught as Error).message;
+      expect(message).toContain('Stdout: ...');
+      expect(message).toContain('STDOUT_TAIL');
+      expect(message).toContain('Stderr: ...');
+      expect(message).toContain('STDERR_TAIL');
+      expect(message.length).toBeLessThan(4500);
+    } finally {
+      spy.mockRestore();
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('warns when forge stdout was truncated past the buffer limit', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'state-diff-stdout-trunc-'));
+    const evmDir = path.join(tmpRoot, 'evm');
+    await fs.mkdir(evmDir, { recursive: true });
+    const client = new StateDiffClient(0, tmpRoot);
+    const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    const controller = new AbortController();
+    const spy = spyRunCommand(client).mockImplementation(async () => {
+      controller.abort();
+      return mockResult({ stdout: 'tail', stdoutTruncated: true, code: 0 });
+    });
+
+    try {
+      await expect(
+        client.simulate('http://127.0.0.1:8545', ['forge', 'script', 'A'], evmDir, {
+          signal: controller.signal,
+        })
+      ).rejects.toThrow(/was aborted/);
+      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('forge stdout exceeded buffer'));
+    } finally {
+      spy.mockRestore();
+      warnSpy.mockRestore();
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('clears stale stateDiff.json before spawn, removes it on failure, and preserves primary errors', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'state-diff-cleanup-'));
+    const evmDir = path.join(tmpRoot, 'evm');
+    await fs.mkdir(evmDir, { recursive: true });
+    const stateDiffFile = path.join(evmDir, 'stateDiff.json');
+    const client = new StateDiffClient(0, tmpRoot);
+    const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    const spy = spyRunCommand(client).mockImplementation(async () => {
+      await expect(fs.access(stateDiffFile)).rejects.toThrow();
+      await fs.writeFile(stateDiffFile, '{"stale":true}');
+      return mockResult({ stderr: 'boom' });
+    });
+
+    try {
+      await fs.writeFile(stateDiffFile, '{"old":true}');
+      await expect(
+        client.simulate('http://127.0.0.1:8545', ['forge', 'script', 'A'], evmDir)
+      ).rejects.toThrow(/exit code 1/);
+      await expect(fs.access(stateDiffFile)).rejects.toThrow();
+
+      // If cleanup fails after a primary error, the original simulation error is not masked.
+      spy.mockImplementationOnce(async () => {
+        await fs.mkdir(stateDiffFile); // Causes unlink in catch to fail with EISDIR/EPERM.
+        return mockResult({ stderr: 'primary-boom' });
+      });
+      await expect(
+        client.simulate('http://127.0.0.1:8545', ['forge', 'script', 'A'], evmDir)
+      ).rejects.toThrow(/primary-boom/);
+      expect(warnSpy).toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+      warnSpy.mockRestore();
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('aborts an in-flight simulation via AbortSignal, cleans up stateDiff.json, and releases the lock', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'state-diff-abort-'));
+    const evmDir = path.join(tmpRoot, 'evm');
+    await fs.mkdir(evmDir, { recursive: true });
+    const stateDiffFile = path.join(evmDir, 'stateDiff.json');
+    const readyFile = path.join(tmpRoot, 'ready');
+    const controller = new AbortController();
+    const client = new StateDiffClient(0, tmpRoot);
+
+    try {
+      const runPromise = client.simulate(
+        'http://127.0.0.1:8545',
+        [
+          '/bin/sh',
+          '-c',
+          'printf "{}" > stateDiff.json && : > "$1.tmp" && mv "$1.tmp" "$1" && sleep 60',
+          '_',
+          readyFile,
+        ],
+        evmDir,
+        { signal: controller.signal }
+      );
+      void runPromise.catch(() => {});
+
+      await waitForFile(readyFile);
+      await expect(fs.access(stateDiffFile)).resolves.toBeUndefined();
+
+      controller.abort();
+      await expect(runPromise).rejects.toThrow(/was aborted/);
+      await expect(fs.access(stateDiffFile)).rejects.toThrow();
+
+      // Lock is released immediately after abort, so a follow-up simulation can enter.
+      const spy = spyRunCommand(client).mockResolvedValueOnce(
+        mockResult({ stderr: 'after-abort' })
+      );
+      try {
+        await expect(
+          client.simulate('http://127.0.0.1:8545', ['forge', 'script', 'B'], evmDir)
+        ).rejects.toThrow(/after-abort/);
+      } finally {
+        spy.mockRestore();
+      }
+    } finally {
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('aborts an in-flight eth_chainId RPC via AbortSignal, cleans up stateDiff.json, and releases the lock', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'state-diff-rpc-abort-'));
+    const evmDir = path.join(tmpRoot, 'evm');
+    await fs.mkdir(evmDir, { recursive: true });
+    const stateDiffFile = path.join(evmDir, 'stateDiff.json');
+    const controller = new AbortController();
+    const client = new StateDiffClient(0, tmpRoot);
+
+    let markRpcHit!: () => void;
+    const rpcHit = new Promise<void>(resolve => {
+      markRpcHit = resolve;
+    });
+    const server = http.createServer(() => {
+      markRpcHit();
+      // Intentionally keep the connection open until aborted.
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    if (!address || typeof address === 'string') {
+      throw new Error('Failed to bind local test HTTP server');
+    }
+    const rpcUrl = `http://127.0.0.1:${address.port}`;
+
+    const spy = spyRunCommand(client).mockImplementation(async () => {
+      await fs.writeFile(stateDiffFile, '{}');
+      return mockResult({ code: 0 });
+    });
+
+    try {
+      const startedAt = Date.now();
+      const runPromise = client.simulate(rpcUrl, ['forge', 'script', 'A'], evmDir, {
+        signal: controller.signal,
+      });
+      void runPromise.catch(() => {});
+
+      await rpcHit;
+      const responseAborted = new Error('Response aborted');
+      responseAborted.name = 'ResponseAborted';
+      controller.abort(responseAborted);
+      const abortErr = await runPromise.catch(err => err);
+      expect(isAbortError(abortErr)).toBe(true);
+      expect(abortErr).toBeInstanceOf(Error);
+      expect((abortErr as Error).message).toMatch(/was aborted/);
+      expect(Date.now() - startedAt).toBeLessThan(5000);
+      await expect(fs.access(stateDiffFile)).rejects.toThrow();
+
+      // Lock is released immediately after RPC abort, so a follow-up simulation can enter.
+      spy.mockResolvedValueOnce(mockResult({ stderr: 'after-rpc-abort' }));
+      await expect(client.simulate(rpcUrl, ['forge', 'script', 'B'], evmDir)).rejects.toThrow(
+        /after-rpc-abort/
+      );
+    } finally {
+      spy.mockRestore();
+      server.closeAllConnections();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('times out a hung eth_chainId RPC consistently even without a caller AbortSignal', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'state-diff-rpc-timeout-'));
+    const evmDir = path.join(tmpRoot, 'evm');
+    await fs.mkdir(evmDir, { recursive: true });
+    const stateDiffFile = path.join(evmDir, 'stateDiff.json');
+    const client = new StateDiffClient(0, tmpRoot);
+
+    let markRpcHit!: () => void;
+    const rpcHit = new Promise<void>(resolve => {
+      markRpcHit = resolve;
+    });
+    const server = http.createServer(() => {
+      markRpcHit();
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    if (!address || typeof address === 'string') {
+      throw new Error('Failed to bind local test HTTP server');
+    }
+    const rpcUrl = `http://127.0.0.1:${address.port}`;
+
+    const timeoutController = new AbortController();
+    const timeoutSpy = jest
+      .spyOn(AbortSignal, 'timeout')
+      .mockReturnValueOnce(timeoutController.signal);
+    const spy = spyRunCommand(client).mockImplementation(async () => {
+      await fs.writeFile(stateDiffFile, '{}');
+      return mockResult({ code: 0 });
+    });
+
+    try {
+      const runPromise = client.simulate(rpcUrl, ['forge', 'script', 'A'], evmDir);
+      void runPromise.catch(() => {});
+      await rpcHit;
+      timeoutController.abort(
+        new DOMException('The operation was aborted due to timeout', 'TimeoutError')
+      );
+      await expect(runPromise).rejects.toThrow(/eth_chainId RPC timed out after 10000ms/);
+      await expect(fs.access(stateDiffFile)).rejects.toThrow();
+    } finally {
+      timeoutSpy.mockRestore();
+      spy.mockRestore();
+      server.closeAllConnections();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('does not attempt duplicate cleanup when pre-spawn stateDiff.json removal fails', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'state-diff-prespawn-fail-'));
+    const evmDir = path.join(tmpRoot, 'evm');
+    await fs.mkdir(path.join(evmDir, 'stateDiff.json'), { recursive: true });
+    const client = new StateDiffClient(0, tmpRoot);
+    const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    const spy = spyRunCommand(client);
+
+    try {
+      await expect(
+        client.simulate('http://127.0.0.1:8545', ['forge', 'script', 'A'], evmDir)
+      ).rejects.toThrow(/Failed to delete stateDiff\.json/);
+      expect(spy).not.toHaveBeenCalled();
+      expect(warnSpy).not.toHaveBeenCalled();
+
+      // Lock was still released despite the pre-spawn cleanup failure.
+      await fs.rmdir(path.join(evmDir, 'stateDiff.json'));
+      spy.mockResolvedValueOnce(mockResult({ stderr: 'after-prespawn-fail' }));
+      await expect(
+        client.simulate('http://127.0.0.1:8545', ['forge', 'script', 'B'], evmDir)
+      ).rejects.toThrow(/after-prespawn-fail/);
+    } finally {
+      spy.mockRestore();
+      warnSpy.mockRestore();
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
   });
 });
