@@ -1,5 +1,5 @@
 import os from 'os';
-import { isAbortError } from './abort';
+import { createAbortError, isAbortError } from './abort';
 
 const SHUTDOWN_SIGNALS: readonly NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP'];
 
@@ -11,6 +11,7 @@ function signalExitCode(sig: NodeJS.Signals): number {
  * Runs an abortable async operation under CLI shutdown signal handling.
  * The first SIGINT/SIGTERM/SIGHUP aborts the passed AbortSignal for graceful teardown;
  * a repeat signal forces immediate exit so subprocess 'exit' listeners send SIGKILL.
+ * Intended for a single top-level CLI entrypoint; concurrent calls share process signal listeners.
  */
 export async function runWithShutdownSignals<T>(
   run: (signal: AbortSignal) => Promise<T>
@@ -24,7 +25,7 @@ export async function runWithShutdownSignals<T>(
       process.exit(signalExitCode(sig));
     }
     receivedSignal = sig;
-    abortController.abort();
+    abortController.abort(createAbortError(`Received ${sig}`));
   };
   for (const sig of SHUTDOWN_SIGNALS) {
     process.on(sig, onSignal);

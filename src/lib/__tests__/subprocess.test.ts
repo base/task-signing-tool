@@ -3,7 +3,7 @@ import { promises as fs } from 'fs';
 import os from 'os';
 import path from 'path';
 import { isAbortError } from '../abort';
-import { runCommand } from '../subprocess';
+import { runCommand, tailOutput } from '../subprocess';
 import { waitForFile, waitForPidFile, waitForProcessExit } from './process-helpers';
 
 describe('runCommand', () => {
@@ -57,37 +57,26 @@ describe('runCommand', () => {
   });
 
   it('settles on SIGTERM before killGraceMs and includes truncated output tail', async () => {
-    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'subprocess-sigterm-'));
-    const readyFile = path.join(tempDir, 'ready');
     const startedAt = Date.now();
     let caught: unknown;
     try {
-      const runPromise = runCommand({
+      await runCommand({
         command: '/bin/sh',
         args: [
           '-c',
-          's="xxxxxxxxxx"; s="$s$s$s$s$s$s$s$s$s$s"; s="$s$s$s$s$s"; s="$s$s$s$s$s"; printf "%sTAIL_MARKER\\n" "$s" >&2; touch "$1"; exec sleep 60',
-          '_',
-          readyFile,
+          's="xxxxxxxxxx"; s="$s$s$s$s$s$s$s$s$s$s"; s="$s$s$s$s$s"; s="$s$s$s$s$s"; printf "%sTAIL_MARKER\\n" "$s" >&2; exec sleep 60',
         ],
         cwd: process.cwd(),
-        timeoutMs: 600,
+        timeoutMs: 800,
         killGraceMs: 10_000,
       });
-      void runPromise.catch(() => {});
-      await waitForFile(readyFile);
-      try {
-        await runPromise;
-      } catch (err) {
-        caught = err;
-      }
-    } finally {
-      await fs.rm(tempDir, { recursive: true, force: true });
+    } catch (err) {
+      caught = err;
     }
     expect(caught).toBeInstanceOf(Error);
     expect(isAbortError(caught)).toBe(false);
     const errorMessage = (caught as Error).message;
-    expect(errorMessage).toMatch(/timed out after 600ms/);
+    expect(errorMessage).toMatch(/timed out after 800ms/);
     expect(errorMessage).toContain('Stderr: ...');
     expect(errorMessage).toContain('TAIL_MARKER');
     expect(Date.now() - startedAt).toBeLessThan(5000);
@@ -107,12 +96,22 @@ describe('runCommand', () => {
           pidFile,
         ],
         cwd: process.cwd(),
-        timeoutMs: 1000,
+        timeoutMs: 1200,
         killGraceMs: 150,
       });
-      void runPromise.catch(() => {});
-      grandchildPid = await waitForPidFile(pidFile);
-      await expect(runPromise).rejects.toThrow(/timed out after 1000ms/);
+      const settledEarly = runPromise.then(
+        () => {
+          throw new Error('runCommand resolved before grandchild PID file was written');
+        },
+        err => {
+          throw new Error(
+            `runCommand rejected before grandchild PID file was written: ${String(err)}`
+          );
+        }
+      );
+      void settledEarly.catch(() => {});
+      grandchildPid = await Promise.race([waitForPidFile(pidFile), settledEarly]);
+      await expect(runPromise).rejects.toThrow(/timed out after 1200ms/);
       await expect(waitForProcessExit(grandchildPid)).resolves.toBe(true);
     } finally {
       if (grandchildPid) {
@@ -342,5 +341,15 @@ describe('runCommand', () => {
       }
       await fs.rm(tempDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('tailOutput', () => {
+  it('returns short strings unchanged and truncates longer strings with an ellipsis prefix', () => {
+    expect(tailOutput('')).toBe('');
+    const exact = 'a'.repeat(2000);
+    expect(tailOutput(exact)).toBe(exact);
+    const over = `prefix${'b'.repeat(1995)}TAIL!`;
+    expect(tailOutput(over)).toBe(`...${'b'.repeat(1995)}TAIL!`);
   });
 });

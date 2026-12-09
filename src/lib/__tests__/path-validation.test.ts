@@ -34,6 +34,26 @@ describe('assertRealPathWithinDir', () => {
     await fs.symlink(allowedDir, allowedAlias);
     const outsideFile = path.join(outsideDir, 'file.txt');
     await fs.writeFile(outsideFile, 'x');
+    // Also place a same-named file inside allowedDir so a lexical collapse of escapeSubLink/.. would falsely succeed.
+    await fs.writeFile(path.join(allowedDir, 'file.txt'), 'inside');
+    const outsideSub = path.join(outsideDir, 'sub');
+    const escapeSubLink = path.join(allowedDir, 'escape-sub-link');
+    const danglingEscapeAbs = path.join(allowedDir, 'dangling-escape-abs');
+    const danglingEscapeRel = path.join(allowedDir, 'dangling-escape-rel');
+    const danglingInside = path.join(allowedDir, 'dangling-inside');
+    const loopA = path.join(allowedDir, 'loop-a');
+    const loopB = path.join(allowedDir, 'loop-b');
+    await fs.mkdir(outsideSub, { recursive: true });
+    await fs.symlink(outsideSub, escapeSubLink);
+    await fs.symlink(path.join(outsideDir, 'missing'), danglingEscapeAbs);
+    await fs.symlink(path.join('..', 'outside', 'missing'), danglingEscapeRel);
+    await fs.symlink(path.join(insideDir, 'missing'), danglingInside);
+    await fs.symlink(loopB, loopA);
+    await fs.symlink(loopA, loopB);
+    const outsideLoop = path.join(outsideDir, 'outside-loop');
+    const escapeLoopLink = path.join(allowedDir, 'escape-loop');
+    await fs.symlink(outsideLoop, outsideLoop);
+    await fs.symlink(outsideLoop, escapeLoopLink);
 
     try {
       const realAllowedDir = await fs.realpath(allowedDir);
@@ -68,6 +88,39 @@ describe('assertRealPathWithinDir', () => {
       await expect(
         assertRealPathWithinDir(path.join(outsideFile, 'nested'), allowedDir)
       ).rejects.toThrow(/Path traversal detected/);
+      // POSIX symlink + '..' must resolve the symlink before '..', not collapse it lexically.
+      await expect(
+        assertRealPathWithinDir(`${escapeSubLink}${path.sep}..${path.sep}file.txt`, allowedDir)
+      ).rejects.toThrow(/Path traversal detected/);
+      await expect(
+        assertRealPathWithinDir(`${escapeSubLink}${path.sep}..${path.sep}missing`, allowedDir)
+      ).rejects.toThrow(/Path traversal detected/);
+      // Dangling symlinks inside allowedDir pointing outside fail with path traversal, not ENOENT.
+      await expect(assertRealPathWithinDir(danglingEscapeAbs, allowedDir)).rejects.toThrow(
+        /Path traversal detected/
+      );
+      await expect(assertRealPathWithinDir(danglingEscapeRel, allowedDir)).rejects.toThrow(
+        /Path traversal detected/
+      );
+      // Dangling symlinks pointing within allowedDir still surface ENOENT.
+      await expect(assertRealPathWithinDir(danglingInside, allowedDir)).rejects.toMatchObject({
+        code: 'ENOENT',
+      });
+      // Traversal through a nonexistent outside path followed by '..' back inside fails with path traversal.
+      await expect(
+        assertRealPathWithinDir(
+          `${outsideDir}${path.sep}missing${path.sep}..${path.sep}..${path.sep}allowed${path.sep}inside`,
+          allowedDir
+        )
+      ).rejects.toThrow(/Path traversal detected/);
+      // Symlink loops inside allowedDir terminate and surface ELOOP.
+      await expect(assertRealPathWithinDir(loopA, allowedDir)).rejects.toMatchObject({
+        code: 'ELOOP',
+      });
+      // Symlink loops escaping outside allowedDir fail with path traversal, not ELOOP.
+      await expect(assertRealPathWithinDir(escapeLoopLink, allowedDir)).rejects.toThrow(
+        /Path traversal detected/
+      );
     } finally {
       await fs.rm(sandboxRoot, { recursive: true, force: true });
     }

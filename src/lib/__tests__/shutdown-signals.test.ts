@@ -20,6 +20,7 @@ describe('runWithShutdownSignals', () => {
   it('aborts the signal, returns 128+signum on AbortError, and removes listeners', async () => {
     const beforeInt = process.listenerCount('SIGINT');
     let observedAbort = false;
+    let observedReason: unknown;
 
     const res = await runWithShutdownSignals(
       signal =>
@@ -28,6 +29,7 @@ describe('runWithShutdownSignals', () => {
             'abort',
             () => {
               observedAbort = true;
+              observedReason = signal.reason;
               reject(createAbortError('aborted'));
             },
             { once: true }
@@ -37,6 +39,9 @@ describe('runWithShutdownSignals', () => {
     );
 
     expect(observedAbort).toBe(true);
+    expect(observedReason).toBeInstanceOf(Error);
+    expect((observedReason as Error).name).toBe('AbortError');
+    expect((observedReason as Error).message).toContain('SIGINT');
     expect(res).toEqual({
       aborted: true,
       signal: 'SIGINT',

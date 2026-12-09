@@ -20,23 +20,68 @@ export function assertWithinDir(targetPath: string, allowedDir: string): string 
   return resolved;
 }
 
-async function resolveCanonicalCandidate(resolvedTarget: string): Promise<string> {
-  let current = resolvedTarget;
-  const suffix: string[] = [];
-  while (true) {
-    const parent = path.dirname(current);
-    if (parent === current) {
-      return resolvedTarget;
-    }
-    suffix.unshift(path.basename(current));
-    current = parent;
-    try {
-      const realAncestor = await fs.realpath(current);
-      return path.join(realAncestor, ...suffix);
-    } catch {
-      // Keep walking up until an existing, readable ancestor is found.
-    }
+const MAX_SYMLINK_DEPTH = 40;
+
+function splitPathSegments(rawPath: string): string[] {
+  const sepPattern = process.platform === 'win32' ? /[\\/]+/ : '/';
+  return rawPath.split(sepPattern).filter(segment => segment !== '' && segment !== '.');
+}
+
+async function resolveCanonicalCandidate(
+  targetPath: string,
+  realAllowedDir: string
+): Promise<string> {
+  let current: string;
+  let segments: string[];
+  if (path.isAbsolute(targetPath)) {
+    const { root } = path.parse(targetPath);
+    current = root;
+    segments = splitPathSegments(targetPath.slice(root.length));
+  } else {
+    current = await fs.realpath(process.cwd()).catch(() => process.cwd());
+    segments = splitPathSegments(targetPath);
   }
+
+  let symlinksFollowed = 0;
+  while (segments.length > 0) {
+    const segment = segments.shift()!;
+    if (segment === '..') {
+      current = path.dirname(current);
+      continue;
+    }
+    const next = path.join(current, segment);
+    try {
+      current = await fs.realpath(next);
+      continue;
+    } catch {
+      // Fall through to inspect broken/looping symlinks or nonexistent segments.
+    }
+    try {
+      const stat = await fs.lstat(next);
+      if (stat.isSymbolicLink()) {
+        if (symlinksFollowed >= MAX_SYMLINK_DEPTH) {
+          return next;
+        }
+        symlinksFollowed += 1;
+        const linkTarget = await fs.readlink(next);
+        if (path.isAbsolute(linkTarget)) {
+          const { root } = path.parse(linkTarget);
+          current = root;
+          segments = [...splitPathSegments(linkTarget.slice(root.length)), ...segments];
+        } else {
+          segments = [...splitPathSegments(linkTarget), ...segments];
+        }
+        continue;
+      }
+    } catch {
+      // Segment does not exist or cannot be traversed.
+    }
+    if (!isWithinResolvedDir(next, realAllowedDir)) {
+      return next;
+    }
+    return path.resolve(next, ...segments);
+  }
+  return current;
 }
 
 /**
@@ -49,15 +94,16 @@ export async function assertRealPathWithinDir(
   targetPath: string,
   allowedDir: string
 ): Promise<string> {
-  const resolvedTarget = path.resolve(targetPath);
-  const resolvedAllowedDir = path.resolve(allowedDir);
-  const realAllowedDir = await fs.realpath(resolvedAllowedDir);
+  const realAllowedDir = await fs.realpath(allowedDir);
 
   let realTarget: string;
   try {
-    realTarget = await fs.realpath(resolvedTarget);
+    realTarget = await fs.realpath(targetPath);
   } catch (err: unknown) {
-    const canonicalCandidate = await resolveCanonicalCandidate(resolvedTarget);
+    if (targetPath === '') {
+      throw err;
+    }
+    const canonicalCandidate = await resolveCanonicalCandidate(targetPath, realAllowedDir);
     if (!isWithinResolvedDir(canonicalCandidate, realAllowedDir)) {
       throw new Error(
         `Path traversal detected: ${canonicalCandidate} is outside allowed directory ${realAllowedDir}`
