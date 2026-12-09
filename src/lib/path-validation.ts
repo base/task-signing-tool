@@ -1,4 +1,10 @@
+import { promises as fs } from 'fs';
 import path from 'path';
+
+function isWithinResolvedDir(resolvedTarget: string, resolvedDir: string): boolean {
+  const relative = path.relative(resolvedDir, resolvedTarget);
+  return relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+}
 
 /**
  * Validates that a resolved path is within the given directory.
@@ -8,8 +14,21 @@ import path from 'path';
 export function assertWithinDir(targetPath: string, allowedDir: string): string {
   const resolved = path.resolve(targetPath);
   const dir = path.resolve(allowedDir);
-  if (!resolved.startsWith(dir + path.sep) && resolved !== dir) {
+  if (!isWithinResolvedDir(resolved, dir)) {
     throw new Error(`Path traversal detected: ${resolved} is outside allowed directory ${dir}`);
   }
   return resolved;
+}
+
+/**
+ * Validates that an existing path stays within allowedDir after resolving symlinks.
+ * Returns the canonical (realpath) path.
+ */
+export async function assertRealPathWithinDir(
+  targetPath: string,
+  allowedDir: string
+): Promise<string> {
+  const realAllowedDir = await fs.realpath(allowedDir);
+  const realTarget = await fs.realpath(targetPath);
+  return assertWithinDir(realTarget, realAllowedDir);
 }
