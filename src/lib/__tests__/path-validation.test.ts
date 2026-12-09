@@ -1,0 +1,52 @@
+import { describe, expect, it } from '@jest/globals';
+import { promises as fs } from 'fs';
+import os from 'os';
+import path from 'path';
+import { assertRealPathWithinDir, assertWithinDir } from '../path-validation';
+
+describe('assertWithinDir', () => {
+  it('accepts paths equal to or nested inside allowedDir', () => {
+    expect(assertWithinDir('/a/b', '/a/b')).toBe('/a/b');
+    expect(assertWithinDir('/a/b/c', '/a/b')).toBe('/a/b/c');
+    expect(assertWithinDir('/foo/bar', '/')).toBe('/foo/bar');
+  });
+
+  it('rejects sibling prefixes and parent traversal', () => {
+    expect(() => assertWithinDir('/a/bc', '/a/b')).toThrow(/Path traversal detected/);
+    expect(() => assertWithinDir('/a/b/../outside', '/a/b')).toThrow(/Path traversal detected/);
+  });
+});
+
+describe('assertRealPathWithinDir', () => {
+  it('resolves in-dir symlinks and rejects escaping symlinks', async () => {
+    const sandboxRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'path-val-'));
+    const allowedDir = path.join(sandboxRoot, 'allowed');
+    const insideDir = path.join(allowedDir, 'inside');
+    const outsideDir = path.join(sandboxRoot, 'outside');
+    const insideLink = path.join(allowedDir, 'inside-link');
+    const escapeLink = path.join(allowedDir, 'escape-link');
+    const allowedAlias = path.join(sandboxRoot, 'allowed-alias');
+
+    await fs.mkdir(insideDir, { recursive: true });
+    await fs.mkdir(outsideDir, { recursive: true });
+    await fs.symlink(insideDir, insideLink);
+    await fs.symlink(outsideDir, escapeLink);
+    await fs.symlink(allowedDir, allowedAlias);
+
+    try {
+      const realInside = await fs.realpath(insideDir);
+      await expect(assertRealPathWithinDir(insideLink, allowedDir)).resolves.toBe(realInside);
+      // Canonicalized target against a symlinked allowedDir (e.g. macOS /private/var vs /var).
+      await expect(assertRealPathWithinDir(realInside, allowedAlias)).resolves.toBe(realInside);
+      await expect(assertRealPathWithinDir(escapeLink, allowedDir)).rejects.toThrow(
+        /Path traversal detected/
+      );
+      // Lexical escape fails before touching nonexistent target on disk.
+      await expect(
+        assertRealPathWithinDir(path.join(sandboxRoot, 'does-not-exist'), allowedDir)
+      ).rejects.toThrow(/Path traversal detected/);
+    } finally {
+      await fs.rm(sandboxRoot, { recursive: true, force: true });
+    }
+  });
+});
