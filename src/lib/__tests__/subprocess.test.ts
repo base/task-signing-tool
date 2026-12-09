@@ -2,8 +2,9 @@ import { describe, expect, it } from '@jest/globals';
 import { promises as fs } from 'fs';
 import os from 'os';
 import path from 'path';
-import { isAbortError, runCommand } from '../subprocess';
-import { waitForPidFile, waitForProcessExit } from './process-helpers';
+import { isAbortError } from '../abort';
+import { runCommand } from '../subprocess';
+import { waitForFile, waitForPidFile, waitForProcessExit } from './process-helpers';
 
 describe('runCommand', () => {
   it('rejects cleanly when spawning a nonexistent binary (ENOENT)', async () => {
@@ -56,21 +57,32 @@ describe('runCommand', () => {
   });
 
   it('settles on SIGTERM before killGraceMs and includes truncated output tail', async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'subprocess-sigterm-'));
+    const readyFile = path.join(tempDir, 'ready');
     const startedAt = Date.now();
     let caught: unknown;
     try {
-      await runCommand({
-        command: 'node',
+      const runPromise = runCommand({
+        command: '/bin/sh',
         args: [
-          '-e',
-          "process.stderr.write('x'.repeat(2500) + 'TAIL_MARKER\\n'); setInterval(() => {}, 60000);",
+          '-c',
+          's="xxxxxxxxxx"; s="$s$s$s$s$s$s$s$s$s$s"; s="$s$s$s$s$s"; s="$s$s$s$s$s"; printf "%sTAIL_MARKER\\n" "$s" >&2; touch "$1"; exec sleep 60',
+          '_',
+          readyFile,
         ],
         cwd: process.cwd(),
         timeoutMs: 600,
         killGraceMs: 10_000,
       });
-    } catch (err) {
-      caught = err;
+      void runPromise.catch(() => {});
+      await waitForFile(readyFile);
+      try {
+        await runPromise;
+      } catch (err) {
+        caught = err;
+      }
+    } finally {
+      await fs.rm(tempDir, { recursive: true, force: true });
     }
     expect(caught).toBeInstanceOf(Error);
     expect(isAbortError(caught)).toBe(false);
@@ -186,12 +198,12 @@ describe('runCommand', () => {
     expect(result.stderrTruncated).toBe(false);
   });
 
-  it('keeps the exact tail across many streamed chunks exceeding maxStdoutChars', async () => {
+  it('keeps the exact tail across many streamed chunks exceeding compaction threshold', async () => {
     const result = await runCommand({
       command: 'node',
       args: [
         '-e',
-        'for (let i = 0; i < 2000; i++) process.stdout.write(String(i).padStart(4, "0") + "\\n");',
+        'let i = 0; function next() { if (i >= 1500) return; process.stdout.write(String(i++).padStart(4, "0") + "\\n"); setImmediate(next); } next();',
       ],
       cwd: process.cwd(),
       timeoutMs: 5000,
@@ -199,13 +211,58 @@ describe('runCommand', () => {
     });
     expect(result.code).toBe(0);
     expect(result.stdout.length).toBe(100);
-    expect(result.stdout.endsWith('1998\n1999\n')).toBe(true);
+    expect(result.stdout.endsWith('1498\n1499\n')).toBe(true);
     expect(result.stdoutTruncated).toBe(true);
   });
 
-  it('rejects immediately without spawning when signal is already aborted', async () => {
+  it('shares a single exit listener across many concurrent commands', async () => {
+    const beforeExit = process.listenerCount('exit');
+    const runs = Array.from({ length: 12 }, () =>
+      runCommand({
+        command: '/bin/sh',
+        args: ['-c', 'sleep 0.1; printf ok'],
+        cwd: process.cwd(),
+        timeoutMs: 5000,
+      })
+    );
+    expect(process.listenerCount('exit')).toBe(beforeExit + 1);
+    const results = await Promise.all(runs);
+    expect(results.every(r => r.code === 0 && r.stdout === 'ok')).toBe(true);
+    expect(process.listenerCount('exit')).toBe(beforeExit);
+  });
+
+  it('rejects invalid timeoutMs and killGraceMs values with RangeError', async () => {
+    await expect(
+      runCommand({
+        command: '/bin/sh',
+        args: ['-c', 'true'],
+        cwd: process.cwd(),
+        timeoutMs: Number.POSITIVE_INFINITY,
+      })
+    ).rejects.toThrow(RangeError);
+    await expect(
+      runCommand({
+        command: '/bin/sh',
+        args: ['-c', 'true'],
+        cwd: process.cwd(),
+        timeoutMs: 0,
+      })
+    ).rejects.toThrow(RangeError);
+    await expect(
+      runCommand({
+        command: '/bin/sh',
+        args: ['-c', 'true'],
+        cwd: process.cwd(),
+        timeoutMs: 1000,
+        killGraceMs: -1,
+      })
+    ).rejects.toThrow(RangeError);
+  });
+
+  it('rejects immediately without spawning when signal is already aborted and preserves cause', async () => {
     const controller = new AbortController();
-    controller.abort();
+    const abortReason = new Error('client disconnected');
+    controller.abort(abortReason);
     let caught: unknown;
     try {
       await runCommand({
@@ -221,6 +278,7 @@ describe('runCommand', () => {
     expect(caught).toBeInstanceOf(Error);
     expect(isAbortError(caught)).toBe(true);
     expect((caught as Error).message).toMatch(/was aborted/);
+    expect((caught as Error).cause).toBe(abortReason);
   });
 
   it('terminates the process group when AbortSignal aborts an in-flight command', async () => {

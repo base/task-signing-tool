@@ -21,8 +21,9 @@ export function assertWithinDir(targetPath: string, allowedDir: string): string 
 }
 
 /**
- * Validates that an existing path stays within allowedDir both lexically and after
- * resolving symlinks. Returns the canonical (realpath) path.
+ * Validates that an existing path stays within allowedDir after resolving symlinks.
+ * Rejects nonexistent lexical escapes with a path traversal error rather than ENOENT.
+ * Returns the canonical (realpath) path.
  */
 export async function assertRealPathWithinDir(
   targetPath: string,
@@ -32,17 +33,21 @@ export async function assertRealPathWithinDir(
   const resolvedAllowedDir = path.resolve(allowedDir);
   const realAllowedDir = await fs.realpath(resolvedAllowedDir);
 
-  // Reject lexical escapes before touching targetPath on disk, while allowing callers
-  // that pass a canonicalized target against a symlinked allowedDir (e.g. macOS /var).
-  if (
-    !isWithinResolvedDir(resolvedTarget, resolvedAllowedDir) &&
-    !isWithinResolvedDir(resolvedTarget, realAllowedDir)
-  ) {
-    throw new Error(
-      `Path traversal detected: ${resolvedTarget} is outside allowed directory ${resolvedAllowedDir}`
-    );
+  let realTarget: string;
+  try {
+    realTarget = await fs.realpath(resolvedTarget);
+  } catch (err: unknown) {
+    if (
+      (err as NodeJS.ErrnoException)?.code === 'ENOENT' &&
+      !isWithinResolvedDir(resolvedTarget, resolvedAllowedDir) &&
+      !isWithinResolvedDir(resolvedTarget, realAllowedDir)
+    ) {
+      throw new Error(
+        `Path traversal detected: ${resolvedTarget} is outside allowed directory ${resolvedAllowedDir}`
+      );
+    }
+    throw err;
   }
 
-  const realTarget = await fs.realpath(resolvedTarget);
   return assertWithinDir(realTarget, realAllowedDir);
 }

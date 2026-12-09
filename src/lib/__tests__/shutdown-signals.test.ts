@@ -1,7 +1,7 @@
 import { describe, expect, it, jest } from '@jest/globals';
 import os from 'os';
 import { runWithShutdownSignals } from '../shutdown-signals';
-import { createAbortError } from '../subprocess';
+import { createAbortError } from '../abort';
 
 describe('runWithShutdownSignals', () => {
   it('returns the value and removes signal listeners on clean completion', async () => {
@@ -71,20 +71,24 @@ describe('runWithShutdownSignals', () => {
     expect(process.listenerCount('SIGHUP')).toBe(beforeHup);
   });
 
-  it('calls exit with 128+signum immediately on a repeat signal', async () => {
+  it('calls process.exit with 128+signum immediately on a repeat signal', async () => {
     const exitSentinel = new Error('forced-exit');
-    const exitMock = jest.fn<(code: number) => never>(() => {
+    const exitSpy = jest.spyOn(process, 'exit').mockImplementation((() => {
       throw exitSentinel;
-    });
+    }) as never);
 
-    await expect(
-      runWithShutdownSignals(async () => {
-        process.emit('SIGINT', 'SIGINT');
-        process.emit('SIGTERM', 'SIGTERM');
-        return 'unreachable';
-      }, exitMock)
-    ).rejects.toBe(exitSentinel);
+    try {
+      await expect(
+        runWithShutdownSignals(async () => {
+          process.emit('SIGINT', 'SIGINT');
+          process.emit('SIGTERM', 'SIGTERM');
+          return 'unreachable';
+        })
+      ).rejects.toBe(exitSentinel);
 
-    expect(exitMock).toHaveBeenCalledWith(128 + os.constants.signals.SIGTERM);
+      expect(exitSpy).toHaveBeenCalledWith(128 + os.constants.signals.SIGTERM);
+    } finally {
+      exitSpy.mockRestore();
+    }
   });
 });

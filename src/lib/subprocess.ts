@@ -1,9 +1,11 @@
 import { type ChildProcess, spawn } from 'child_process';
+import { createAbortError } from './abort';
 
 const DEFAULT_KILL_GRACE_MS = 5000;
 const OUTPUT_TAIL_CHARS = 2000;
 const DEFAULT_MAX_STDOUT_CHARS = 16 * 1024 * 1024;
 const DEFAULT_MAX_STDERR_CHARS = 1 * 1024 * 1024;
+const MAX_TIMEOUT_MS = 2_147_483_647; // Max 32-bit signed int for Node.js setTimeout.
 
 export type RunCommandOptions = {
   command: string;
@@ -46,19 +48,26 @@ function killProcessTree(child: ChildProcess, signal: NodeJS.Signals): void {
   }
 }
 
-export function createAbortError(message: string): Error {
-  const err = new Error(message);
-  err.name = 'AbortError';
-  return err;
+const activeChildren = new Set<ChildProcess>();
+
+function killAllActiveChildren(): void {
+  for (const child of activeChildren) {
+    killProcessTree(child, 'SIGKILL');
+  }
+  activeChildren.clear();
 }
 
-export function isAbortError(err: unknown): boolean {
-  return (
-    typeof err === 'object' &&
-    err !== null &&
-    'name' in err &&
-    (err as { name?: unknown }).name === 'AbortError'
-  );
+function trackActiveChild(child: ChildProcess): () => void {
+  if (activeChildren.size === 0) {
+    process.on('exit', killAllActiveChildren);
+  }
+  activeChildren.add(child);
+  return () => {
+    if (!activeChildren.delete(child)) return;
+    if (activeChildren.size === 0) {
+      process.off('exit', killAllActiveChildren);
+    }
+  };
 }
 
 export function tailOutput(text: string): string {
@@ -124,7 +133,8 @@ function formatTerminationError(
   timeoutMs: number,
   reason: TerminationReason,
   stdout: string,
-  stderr: string
+  stderr: string,
+  abortCause?: unknown
 ): Error {
   const details = [
     stdout ? `\nStdout: ${tailOutput(stdout)}` : '',
@@ -132,7 +142,10 @@ function formatTerminationError(
   ].join('');
   const cause = reason === 'timeout' ? `timed out after ${timeoutMs}ms` : 'was aborted';
   const message = `Command "${command}" ${cause}.${details}`;
-  return reason === 'abort' ? createAbortError(message) : new Error(message);
+  if (reason === 'abort') {
+    return createAbortError(message, abortCause !== undefined ? { cause: abortCause } : undefined);
+  }
+  return new Error(message);
 }
 
 /**
@@ -151,9 +164,20 @@ export function runCommand({
   maxStdoutChars = DEFAULT_MAX_STDOUT_CHARS,
   maxStderrChars = DEFAULT_MAX_STDERR_CHARS,
 }: RunCommandOptions): Promise<RunCommandResult> {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0 || timeoutMs > MAX_TIMEOUT_MS) {
+    return Promise.reject(
+      new RangeError(`timeoutMs must be a finite number between 1 and ${MAX_TIMEOUT_MS}`)
+    );
+  }
+  if (!Number.isFinite(killGraceMs) || killGraceMs < 0 || killGraceMs > MAX_TIMEOUT_MS) {
+    return Promise.reject(
+      new RangeError(`killGraceMs must be a finite number between 0 and ${MAX_TIMEOUT_MS}`)
+    );
+  }
+
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
-      reject(formatTerminationError(command, timeoutMs, 'abort', '', ''));
+      reject(formatTerminationError(command, timeoutMs, 'abort', '', '', signal.reason));
       return;
     }
 
@@ -170,17 +194,14 @@ export function runCommand({
     let terminationReason: TerminationReason | null = null;
     let killTimeout: NodeJS.Timeout | undefined;
 
-    const onExit = () => {
-      killProcessTree(child, 'SIGKILL');
-    };
+    const untrackChild = trackActiveChild(child);
     const onAbort = () => terminate('abort');
-    process.once('exit', onExit);
     signal?.addEventListener('abort', onAbort, { once: true });
 
     const cleanup = () => {
       clearTimeout(timeout);
       if (killTimeout) clearTimeout(killTimeout);
-      process.off('exit', onExit);
+      untrackChild();
       signal?.removeEventListener('abort', onAbort);
     };
 
@@ -189,7 +210,14 @@ export function runCommand({
       settled = true;
       cleanup();
       reject(
-        formatTerminationError(command, timeoutMs, reason, stdout.toString(), stderr.toString())
+        formatTerminationError(
+          command,
+          timeoutMs,
+          reason,
+          stdout.toString(),
+          stderr.toString(),
+          reason === 'abort' ? signal?.reason : undefined
+        )
       );
     };
 

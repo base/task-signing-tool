@@ -1,5 +1,5 @@
 import os from 'os';
-import { isAbortError } from './subprocess';
+import { isAbortError } from './abort';
 
 const SHUTDOWN_SIGNALS: readonly NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP'];
 
@@ -13,8 +13,7 @@ function signalExitCode(sig: NodeJS.Signals): number {
  * a repeat signal forces immediate exit so subprocess 'exit' listeners send SIGKILL.
  */
 export async function runWithShutdownSignals<T>(
-  run: (signal: AbortSignal) => Promise<T>,
-  exit: (code: number) => never = code => process.exit(code)
+  run: (signal: AbortSignal) => Promise<T>
 ): Promise<
   { aborted: true; signal: NodeJS.Signals; exitCode: number } | { aborted: false; value: T }
 > {
@@ -22,7 +21,7 @@ export async function runWithShutdownSignals<T>(
   let receivedSignal: NodeJS.Signals | null = null;
   const onSignal = (sig: NodeJS.Signals) => {
     if (receivedSignal) {
-      exit(signalExitCode(sig));
+      process.exit(signalExitCode(sig));
     }
     receivedSignal = sig;
     abortController.abort();

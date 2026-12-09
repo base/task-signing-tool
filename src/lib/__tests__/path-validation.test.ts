@@ -34,17 +34,26 @@ describe('assertRealPathWithinDir', () => {
     await fs.symlink(allowedDir, allowedAlias);
 
     try {
+      const realAllowedDir = await fs.realpath(allowedDir);
       const realInside = await fs.realpath(insideDir);
       await expect(assertRealPathWithinDir(insideLink, allowedDir)).resolves.toBe(realInside);
       // Canonicalized target against a symlinked allowedDir (e.g. macOS /private/var vs /var).
       await expect(assertRealPathWithinDir(realInside, allowedAlias)).resolves.toBe(realInside);
+      // Symlinked target against a canonicalized allowedDir (the mirror macOS case).
+      await expect(
+        assertRealPathWithinDir(path.join(allowedAlias, 'inside'), realAllowedDir)
+      ).resolves.toBe(realInside);
       await expect(assertRealPathWithinDir(escapeLink, allowedDir)).rejects.toThrow(
         /Path traversal detected/
       );
-      // Lexical escape fails before touching nonexistent target on disk.
+      // Nonexistent lexical escape fails with path traversal rather than ENOENT.
       await expect(
         assertRealPathWithinDir(path.join(sandboxRoot, 'does-not-exist'), allowedDir)
       ).rejects.toThrow(/Path traversal detected/);
+      // Nonexistent in-dir target surfaces ENOENT.
+      await expect(
+        assertRealPathWithinDir(path.join(allowedDir, 'does-not-exist'), allowedDir)
+      ).rejects.toMatchObject({ code: 'ENOENT' });
     } finally {
       await fs.rm(sandboxRoot, { recursive: true, force: true });
     }
