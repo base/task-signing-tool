@@ -32,6 +32,8 @@ describe('assertRealPathWithinDir', () => {
     await fs.symlink(insideDir, insideLink);
     await fs.symlink(outsideDir, escapeLink);
     await fs.symlink(allowedDir, allowedAlias);
+    const outsideFile = path.join(outsideDir, 'file.txt');
+    await fs.writeFile(outsideFile, 'x');
 
     try {
       const realAllowedDir = await fs.realpath(allowedDir);
@@ -54,6 +56,18 @@ describe('assertRealPathWithinDir', () => {
       await expect(
         assertRealPathWithinDir(path.join(allowedDir, 'does-not-exist'), allowedDir)
       ).rejects.toMatchObject({ code: 'ENOENT' });
+      // Nonexistent target through a symlinked allowedDir alias surfaces ENOENT symmetrically.
+      await expect(
+        assertRealPathWithinDir(path.join(allowedAlias, 'does-not-exist'), realAllowedDir)
+      ).rejects.toMatchObject({ code: 'ENOENT' });
+      // Nonexistent target behind an escaping symlink fails with path traversal rather than ENOENT.
+      await expect(
+        assertRealPathWithinDir(path.join(escapeLink, 'does-not-exist'), allowedDir)
+      ).rejects.toThrow(/Path traversal detected/);
+      // Non-ENOENT errors (such as ENOTDIR) outside allowedDir fail with path traversal, not the OS error.
+      await expect(
+        assertRealPathWithinDir(path.join(outsideFile, 'nested'), allowedDir)
+      ).rejects.toThrow(/Path traversal detected/);
     } finally {
       await fs.rm(sandboxRoot, { recursive: true, force: true });
     }

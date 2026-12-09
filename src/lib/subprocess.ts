@@ -126,19 +126,38 @@ class BoundedOutputBuffer {
     const joined = active.length === 1 ? active[0] : active.join('');
     return joined.length > this.maxChars ? joined.slice(-this.maxChars) : joined;
   }
+
+  tail(limit: number): string {
+    if (this.totalChars === 0 || limit <= 0) return '';
+    let needed = Math.min(limit, this.maxChars);
+    const parts: string[] = [];
+    for (let i = this.chunks.length - 1; i >= this.head && needed > 0; i -= 1) {
+      const chunk = this.chunks[i];
+      if (chunk.length <= needed) {
+        parts.push(chunk);
+        needed -= chunk.length;
+      } else {
+        parts.push(chunk.slice(-needed));
+        needed = 0;
+      }
+    }
+    parts.reverse();
+    const result = parts.length === 1 ? parts[0] : parts.join('');
+    return this._truncated || this.totalChars > result.length ? `...${result}` : result;
+  }
 }
 
 function formatTerminationError(
   command: string,
   timeoutMs: number,
   reason: TerminationReason,
-  stdout: string,
-  stderr: string,
+  stdoutTail: string,
+  stderrTail: string,
   abortCause?: unknown
 ): Error {
   const details = [
-    stdout ? `\nStdout: ${tailOutput(stdout)}` : '',
-    stderr ? `\nStderr: ${tailOutput(stderr)}` : '',
+    stdoutTail ? `\nStdout: ${stdoutTail}` : '',
+    stderrTail ? `\nStderr: ${stderrTail}` : '',
   ].join('');
   const cause = reason === 'timeout' ? `timed out after ${timeoutMs}ms` : 'was aborted';
   const message = `Command "${command}" ${cause}.${details}`;
@@ -152,6 +171,10 @@ function formatTerminationError(
  * Spawns a command in its own process group (on POSIX) with bounded in-memory output,
  * AbortSignal cancellation, timeout escalation (SIGTERM -> SIGKILL + pipe destruction),
  * and best-effort process-group cleanup on process exit.
+ *
+ * During timeout or abort teardown, if the direct child exits and closes stdio before
+ * `killGraceMs` elapses, any remaining processes in its process group are immediately
+ * reaped with SIGKILL rather than waiting out the full grace window.
  */
 export function runCommand({
   command,
@@ -164,7 +187,7 @@ export function runCommand({
   maxStdoutChars = DEFAULT_MAX_STDOUT_CHARS,
   maxStderrChars = DEFAULT_MAX_STDERR_CHARS,
 }: RunCommandOptions): Promise<RunCommandResult> {
-  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0 || timeoutMs > MAX_TIMEOUT_MS) {
+  if (!Number.isFinite(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_TIMEOUT_MS) {
     return Promise.reject(
       new RangeError(`timeoutMs must be a finite number between 1 and ${MAX_TIMEOUT_MS}`)
     );
@@ -173,6 +196,12 @@ export function runCommand({
     return Promise.reject(
       new RangeError(`killGraceMs must be a finite number between 0 and ${MAX_TIMEOUT_MS}`)
     );
+  }
+  if (!Number.isInteger(maxStdoutChars) || maxStdoutChars < 0) {
+    return Promise.reject(new RangeError('maxStdoutChars must be a non-negative integer'));
+  }
+  if (!Number.isInteger(maxStderrChars) || maxStderrChars < 0) {
+    return Promise.reject(new RangeError('maxStderrChars must be a non-negative integer'));
   }
 
   return new Promise((resolve, reject) => {
@@ -214,8 +243,8 @@ export function runCommand({
           command,
           timeoutMs,
           reason,
-          stdout.toString(),
-          stderr.toString(),
+          stdout.tail(OUTPUT_TAIL_CHARS),
+          stderr.tail(OUTPUT_TAIL_CHARS),
           reason === 'abort' ? signal?.reason : undefined
         )
       );

@@ -20,9 +20,29 @@ export function assertWithinDir(targetPath: string, allowedDir: string): string 
   return resolved;
 }
 
+async function resolveCanonicalCandidate(resolvedTarget: string): Promise<string> {
+  let current = resolvedTarget;
+  const suffix: string[] = [];
+  while (true) {
+    const parent = path.dirname(current);
+    if (parent === current) {
+      return resolvedTarget;
+    }
+    suffix.unshift(path.basename(current));
+    current = parent;
+    try {
+      const realAncestor = await fs.realpath(current);
+      return path.join(realAncestor, ...suffix);
+    } catch {
+      // Keep walking up until an existing, readable ancestor is found.
+    }
+  }
+}
+
 /**
  * Validates that an existing path stays within allowedDir after resolving symlinks.
- * Rejects nonexistent lexical escapes with a path traversal error rather than ENOENT.
+ * Rejects paths whose canonical ancestor escapes allowedDir with a path traversal error
+ * rather than surfacing OS errors (such as ENOENT, ENOTDIR, or EACCES).
  * Returns the canonical (realpath) path.
  */
 export async function assertRealPathWithinDir(
@@ -37,13 +57,10 @@ export async function assertRealPathWithinDir(
   try {
     realTarget = await fs.realpath(resolvedTarget);
   } catch (err: unknown) {
-    if (
-      (err as NodeJS.ErrnoException)?.code === 'ENOENT' &&
-      !isWithinResolvedDir(resolvedTarget, resolvedAllowedDir) &&
-      !isWithinResolvedDir(resolvedTarget, realAllowedDir)
-    ) {
+    const canonicalCandidate = await resolveCanonicalCandidate(resolvedTarget);
+    if (!isWithinResolvedDir(canonicalCandidate, realAllowedDir)) {
       throw new Error(
-        `Path traversal detected: ${resolvedTarget} is outside allowed directory ${resolvedAllowedDir}`
+        `Path traversal detected: ${canonicalCandidate} is outside allowed directory ${realAllowedDir}`
       );
     }
     throw err;

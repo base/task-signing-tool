@@ -231,32 +231,59 @@ describe('runCommand', () => {
     expect(process.listenerCount('exit')).toBe(beforeExit);
   });
 
-  it('rejects invalid timeoutMs and killGraceMs values with RangeError', async () => {
-    await expect(
-      runCommand({
+  it('rejects invalid numeric options with RangeError', async () => {
+    const base = {
+      command: '/bin/sh',
+      args: ['-c', 'true'],
+      cwd: process.cwd(),
+      timeoutMs: 1000,
+    };
+    await expect(runCommand({ ...base, timeoutMs: Number.POSITIVE_INFINITY })).rejects.toThrow(
+      RangeError
+    );
+    await expect(runCommand({ ...base, timeoutMs: 0 })).rejects.toThrow(RangeError);
+    await expect(runCommand({ ...base, timeoutMs: 0.5 })).rejects.toThrow(RangeError);
+    await expect(runCommand({ ...base, killGraceMs: -1 })).rejects.toThrow(RangeError);
+    await expect(runCommand({ ...base, maxStdoutChars: Number.NaN })).rejects.toThrow(RangeError);
+    await expect(runCommand({ ...base, maxStdoutChars: -1 })).rejects.toThrow(RangeError);
+    await expect(runCommand({ ...base, maxStdoutChars: 10.5 })).rejects.toThrow(RangeError);
+    await expect(runCommand({ ...base, maxStderrChars: Number.POSITIVE_INFINITY })).rejects.toThrow(
+      RangeError
+    );
+  });
+
+  it('marks termination error tails as truncated even when maxStderrChars is below the tail limit', async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'subprocess-small-tail-'));
+    const readyFile = path.join(tempDir, 'ready');
+    const controller = new AbortController();
+    let caught: unknown;
+    try {
+      const runPromise = runCommand({
         command: '/bin/sh',
-        args: ['-c', 'true'],
+        args: [
+          '-c',
+          'printf "0123456789ABCDEF_END" >&2; touch "$1"; exec sleep 60',
+          '_',
+          readyFile,
+        ],
         cwd: process.cwd(),
-        timeoutMs: Number.POSITIVE_INFINITY,
-      })
-    ).rejects.toThrow(RangeError);
-    await expect(
-      runCommand({
-        command: '/bin/sh',
-        args: ['-c', 'true'],
-        cwd: process.cwd(),
-        timeoutMs: 0,
-      })
-    ).rejects.toThrow(RangeError);
-    await expect(
-      runCommand({
-        command: '/bin/sh',
-        args: ['-c', 'true'],
-        cwd: process.cwd(),
-        timeoutMs: 1000,
-        killGraceMs: -1,
-      })
-    ).rejects.toThrow(RangeError);
+        timeoutMs: 10_000,
+        maxStderrChars: 10,
+        signal: controller.signal,
+      });
+      void runPromise.catch(() => {});
+      await waitForFile(readyFile);
+      controller.abort();
+      try {
+        await runPromise;
+      } catch (err) {
+        caught = err;
+      }
+    } finally {
+      await fs.rm(tempDir, { recursive: true, force: true });
+    }
+    expect(isAbortError(caught)).toBe(true);
+    expect((caught as Error).message).toContain('Stderr: ...ABCDEF_END');
   });
 
   it('rejects immediately without spawning when signal is already aborted and preserves cause', async () => {
