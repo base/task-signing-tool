@@ -63,6 +63,19 @@ describe('runWithShutdownSignals', () => {
     });
   });
 
+  it('treats errors wrapping an AbortError in cause as aborted after a signal', async () => {
+    const res = await runWithShutdownSignals(async () => {
+      process.emit('SIGINT', 'SIGINT');
+      throw new Error('HTTP request failed', { cause: createAbortError('aborted') });
+    });
+
+    expect(res).toEqual({
+      aborted: true,
+      signal: 'SIGINT',
+      exitCode: 128 + os.constants.signals.SIGINT,
+    });
+  });
+
   it('rethrows non-abort errors even after a signal and still removes listeners', async () => {
     const beforeHup = process.listenerCount('SIGHUP');
 

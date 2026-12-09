@@ -230,27 +230,6 @@ describe('runCommand', () => {
     expect(process.listenerCount('exit')).toBe(beforeExit);
   });
 
-  it('rejects invalid numeric options with RangeError', async () => {
-    const base = {
-      command: '/bin/sh',
-      args: ['-c', 'true'],
-      cwd: process.cwd(),
-      timeoutMs: 1000,
-    };
-    await expect(runCommand({ ...base, timeoutMs: Number.POSITIVE_INFINITY })).rejects.toThrow(
-      RangeError
-    );
-    await expect(runCommand({ ...base, timeoutMs: 0 })).rejects.toThrow(RangeError);
-    await expect(runCommand({ ...base, timeoutMs: 0.5 })).rejects.toThrow(RangeError);
-    await expect(runCommand({ ...base, killGraceMs: -1 })).rejects.toThrow(RangeError);
-    await expect(runCommand({ ...base, maxStdoutChars: Number.NaN })).rejects.toThrow(RangeError);
-    await expect(runCommand({ ...base, maxStdoutChars: -1 })).rejects.toThrow(RangeError);
-    await expect(runCommand({ ...base, maxStdoutChars: 10.5 })).rejects.toThrow(RangeError);
-    await expect(runCommand({ ...base, maxStderrChars: Number.POSITIVE_INFINITY })).rejects.toThrow(
-      RangeError
-    );
-  });
-
   it('marks termination error tails as truncated even when maxStderrChars is below the tail limit', async () => {
     const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'subprocess-small-tail-'));
     const readyFile = path.join(tempDir, 'ready');

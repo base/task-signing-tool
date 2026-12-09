@@ -5,7 +5,6 @@ const DEFAULT_KILL_GRACE_MS = 5000;
 const OUTPUT_TAIL_CHARS = 2000;
 const DEFAULT_MAX_STDOUT_CHARS = 16 * 1024 * 1024;
 const DEFAULT_MAX_STDERR_CHARS = 1 * 1024 * 1024;
-const MAX_TIMEOUT_MS = 2_147_483_647; // Max 32-bit signed int for Node.js setTimeout.
 
 export type RunCommandOptions = {
   command: string;
@@ -35,10 +34,8 @@ function killProcessTree(child: ChildProcess, signal: NodeJS.Signals): void {
     try {
       process.kill(-child.pid, signal);
       return;
-    } catch (err: unknown) {
-      if ((err as NodeJS.ErrnoException)?.code === 'ESRCH') {
-        return;
-      }
+    } catch {
+      // Fall through to child.kill if the process group is gone or inaccessible.
     }
   }
   try {
@@ -74,76 +71,51 @@ export function tailOutput(text: string): string {
   return text.length > OUTPUT_TAIL_CHARS ? `...${text.slice(-OUTPUT_TAIL_CHARS)}` : text;
 }
 
-class BoundedOutputBuffer {
+class BoundedBuffer {
   private chunks: string[] = [];
-  private head = 0;
-  private totalChars = 0;
-  private _truncated = false;
+  private length = 0;
+  truncated = false;
 
   constructor(private readonly maxChars: number) {}
-
-  get truncated(): boolean {
-    return this._truncated;
-  }
 
   append(chunk: string): void {
     if (chunk.length === 0) return;
     if (this.maxChars <= 0) {
-      this._truncated = true;
+      this.truncated = true;
       return;
     }
     if (chunk.length >= this.maxChars) {
-      if (this.totalChars > 0 || chunk.length > this.maxChars) {
-        this._truncated = true;
+      if (this.length > 0 || chunk.length > this.maxChars) {
+        this.truncated = true;
       }
       this.chunks = [chunk.slice(-this.maxChars)];
-      this.head = 0;
-      this.totalChars = this.maxChars;
+      this.length = this.maxChars;
       return;
     }
     this.chunks.push(chunk);
-    this.totalChars += chunk.length;
-    if (this.totalChars > this.maxChars) {
-      this._truncated = true;
-    }
-    while (
-      this.chunks.length - this.head > 1 &&
-      this.totalChars - this.chunks[this.head].length >= this.maxChars
-    ) {
-      this.totalChars -= this.chunks[this.head].length;
-      this.chunks[this.head] = '';
-      this.head += 1;
-    }
-    if (this.head >= 1024 && this.head * 2 >= this.chunks.length) {
-      this.chunks = this.chunks.slice(this.head);
-      this.head = 0;
+    this.length += chunk.length;
+    if (this.length <= this.maxChars) return;
+
+    this.truncated = true;
+    // Compact when buffered chars hit 2x cap for amortized O(1) appends.
+    if (this.length >= this.maxChars * 2) {
+      const kept = this.chunks.join('').slice(-this.maxChars);
+      this.chunks = [kept];
+      this.length = kept.length;
     }
   }
 
   toString(): string {
-    if (this.totalChars === 0) return '';
-    const active = this.head === 0 ? this.chunks : this.chunks.slice(this.head);
-    const joined = active.length === 1 ? active[0] : active.join('');
+    if (this.length === 0) return '';
+    const joined = this.chunks.length === 1 ? this.chunks[0] : this.chunks.join('');
     return joined.length > this.maxChars ? joined.slice(-this.maxChars) : joined;
   }
 
   tail(limit: number): string {
-    if (this.totalChars === 0 || limit <= 0) return '';
-    let needed = Math.min(limit, this.maxChars);
-    const parts: string[] = [];
-    for (let i = this.chunks.length - 1; i >= this.head && needed > 0; i -= 1) {
-      const chunk = this.chunks[i];
-      if (chunk.length <= needed) {
-        parts.push(chunk);
-        needed -= chunk.length;
-      } else {
-        parts.push(chunk.slice(-needed));
-        needed = 0;
-      }
-    }
-    parts.reverse();
-    const result = parts.length === 1 ? parts[0] : parts.join('');
-    return this._truncated || this.totalChars > result.length ? `...${result}` : result;
+    const text = this.toString();
+    if (!text || limit <= 0) return '';
+    const sliced = text.length > limit ? text.slice(-limit) : text;
+    return this.truncated || text.length > sliced.length ? `...${sliced}` : sliced;
   }
 }
 
@@ -172,6 +144,8 @@ function formatTerminationError(
  * AbortSignal cancellation, timeout escalation (SIGTERM -> SIGKILL + pipe destruction),
  * and best-effort process-group cleanup on process exit.
  *
+ * Because POSIX children run in a detached process group, terminal SIGINT is not forwarded
+ * to them automatically; CLI entrypoints should wrap calls with `runWithShutdownSignals`.
  * During timeout or abort teardown, if the direct child exits and closes stdio before
  * `killGraceMs` elapses, any remaining processes in its process group are immediately
  * reaped with SIGKILL rather than waiting out the full grace window.
@@ -187,23 +161,6 @@ export function runCommand({
   maxStdoutChars = DEFAULT_MAX_STDOUT_CHARS,
   maxStderrChars = DEFAULT_MAX_STDERR_CHARS,
 }: RunCommandOptions): Promise<RunCommandResult> {
-  if (!Number.isFinite(timeoutMs) || timeoutMs < 1 || timeoutMs > MAX_TIMEOUT_MS) {
-    return Promise.reject(
-      new RangeError(`timeoutMs must be a finite number between 1 and ${MAX_TIMEOUT_MS}`)
-    );
-  }
-  if (!Number.isFinite(killGraceMs) || killGraceMs < 0 || killGraceMs > MAX_TIMEOUT_MS) {
-    return Promise.reject(
-      new RangeError(`killGraceMs must be a finite number between 0 and ${MAX_TIMEOUT_MS}`)
-    );
-  }
-  if (!Number.isInteger(maxStdoutChars) || maxStdoutChars < 0) {
-    return Promise.reject(new RangeError('maxStdoutChars must be a non-negative integer'));
-  }
-  if (!Number.isInteger(maxStderrChars) || maxStderrChars < 0) {
-    return Promise.reject(new RangeError('maxStderrChars must be a non-negative integer'));
-  }
-
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(formatTerminationError(command, timeoutMs, 'abort', '', '', signal.reason));
@@ -217,8 +174,8 @@ export function runCommand({
       detached: process.platform !== 'win32',
     });
 
-    const stdout = new BoundedOutputBuffer(maxStdoutChars);
-    const stderr = new BoundedOutputBuffer(maxStderrChars);
+    const stdout = new BoundedBuffer(maxStdoutChars);
+    const stderr = new BoundedBuffer(maxStderrChars);
     let settled = false;
     let terminationReason: TerminationReason | null = null;
     let killTimeout: NodeJS.Timeout | undefined;
