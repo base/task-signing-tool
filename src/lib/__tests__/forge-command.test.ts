@@ -143,8 +143,9 @@ describe('parseForgeCommand, validateForgeCommandParts, and formatForgeCommand',
     expect(extractScriptFilePath(standby.scriptTarget)).toBe(
       '../../standby/evm/tasks/update/script/Update.s.sol'
     );
-    expect(extractScriptFilePath('Update')).toBeNull();
+    expect(extractScriptFilePath('Update')).toBe('Update');
     expect(extractScriptFilePath('Update.s.sol:Update')).toBe('Update.s.sol');
+    expect(extractScriptFilePath('EvilLink:Evil')).toBe('EvilLink');
   });
 
   it('ensures verbosity before -- without mutating parsed parts', () => {
@@ -243,6 +244,14 @@ describe('parseForgeCommand, validateForgeCommandParts, and formatForgeCommand',
     ['file URL in --rpc-url=', 'forge script Test --rpc-url=file:///etc/passwd'],
     ['bare alias in --fork-url', 'forge script Test --fork-url mainnet'],
     ['invalid scheme in -f', 'forge script Test -f ftp://eth.example'],
+    [
+      'variadic --skip clap desync before --',
+      'forge script --skip a Safe.s.sol -- /outside/Evil.s.sol',
+    ],
+    [
+      'variadic --skip clap desync before flag',
+      'forge script --skip a Safe.s.sol --json ../../../outside/Evil.s.sol',
+    ],
   ])('rejects invalid command (%s)', (_label, cmd) => {
     expect(() => parseForgeCommand(cmd)).toThrow(InvalidForgeCommandError);
   });
@@ -304,6 +313,8 @@ describe('parseForgeCommand, validateForgeCommandParts, and formatForgeCommand',
     '--verifier-url=https://evil.example',
     '--verifier-api-key=secret',
     '--etherscan-api-key=secret',
+    '--skip',
+    '--skip=test',
     '--unknown-future-flag',
     '-vvvvvv',
   ])('fails closed on disallowed flag %s for both forge and mise invocations', flag => {

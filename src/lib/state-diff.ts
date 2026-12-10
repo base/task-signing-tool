@@ -312,9 +312,6 @@ export class StateDiffClient {
     realWorkdir: string
   ): Promise<void> {
     const scriptFile = extractScriptFilePath(scriptTarget);
-    if (!scriptFile) {
-      return;
-    }
     const realAllowedDir = await fs.realpath(this.allowedDir);
     const resolvedScript = path.resolve(realWorkdir, scriptFile);
     assertWithinDir(resolvedScript, realAllowedDir);

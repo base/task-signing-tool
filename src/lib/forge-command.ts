@@ -149,8 +149,8 @@ const ALLOWED_BOOLEAN_FLAGS = new Set([
 ]);
 
 /**
- * Fail-closed allowlist of simulation-safe `forge script` value-taking flags.
- * Excludes compiler substitution (`--use`), path/config escape (`--root`,
+ * Fail-closed allowlist of single-value, simulation-safe `forge script` flags.
+ * Excludes variadic flags (`--skip`), compiler substitution (`--use`), path/config escape (`--root`,
  * `--config-path`, `-o`/`--out`, `-C`/`--contracts`, `-R`/`--remappings`,
  * `--lib-paths`, `--cache-path`, `--build-info-path`, `--allow-paths`, `--dump`),
  * wallet/key flags (`--private-key`, `--private-keys`, `--mnemonics`,
@@ -198,7 +198,6 @@ const ALLOWED_VALUE_FLAGS = new Set([
   '--batch-size',
   '--color',
   '--ignored-error-codes',
-  '--skip',
 ]);
 
 function hasDisallowedControlChar(value: string): boolean {
@@ -382,21 +381,12 @@ function validateScriptTarget(target: string): void {
 }
 
 /**
- * Extracts the file path portion of a validated `forge script` target (stripping any
- * `:ContractName` suffix), or returns `null` when the target is a bare contract name.
+ * Extracts the path/filename portion of a validated `forge script` target (stripping any
+ * `:ContractName` suffix) so containment checks also catch extensionless files and symlinks.
  */
-export function extractScriptFilePath(scriptTarget: string): string | null {
+export function extractScriptFilePath(scriptTarget: string): string {
   const colonIdx = scriptTarget.indexOf(':');
-  const filePart = colonIdx === -1 ? scriptTarget : scriptTarget.slice(0, colonIdx);
-  if (
-    filePart.includes('/') ||
-    filePart.includes('\\') ||
-    filePart.endsWith('.sol') ||
-    filePart.startsWith('.')
-  ) {
-    return filePart;
-  }
-  return null;
+  return colonIdx === -1 ? scriptTarget : scriptTarget.slice(0, colonIdx);
 }
 
 function validateForgeScriptArgs(forgeScriptArgs: readonly string[]): string {
