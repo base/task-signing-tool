@@ -13,7 +13,7 @@ import {
 import { BalanceChange, StateChange, StateOverride, TaskConfig } from './types/index';
 import contractsCfg from './config/contracts.json';
 import { createAbortError } from './abort';
-import { assertWithinDir } from './path-validation';
+import { assertRealPathWithinDir, assertWithinDir } from './path-validation';
 import {
   extractScriptFilePath,
   formatForgeCommand,
@@ -157,7 +157,7 @@ export class StateDiffClient {
   }> {
     const realAllowedDir = await fs.realpath(this.allowedDir);
     // Validate workdir (including resolved symlinks) to prevent path traversal attacks
-    const realWorkdir = assertWithinDir(await fs.realpath(workdir), realAllowedDir);
+    const realWorkdir = await assertRealPathWithinDir(workdir, realAllowedDir);
     const parsedCmd = validateForgeCommandParts(forgeCmdParts);
     await this.assertScriptTargetWithinAllowedDir(
       parsedCmd.scriptTarget,
@@ -320,8 +320,7 @@ export class StateDiffClient {
       ? `${realWorkdir}${scriptFile}`
       : `${realWorkdir}${path.sep}${scriptFile}`;
     try {
-      const realScript = await fs.realpath(rawScriptPath);
-      assertWithinDir(realScript, realAllowedDir);
+      await assertRealPathWithinDir(rawScriptPath, realAllowedDir);
     } catch (err: unknown) {
       // Bare contract names (e.g. `forge script Upgrade`) are resolved by Foundry inside `script/`/`src/`
       // rather than as a direct path under `realWorkdir`, so ENOENT is allowed here.

@@ -197,4 +197,68 @@ describe('genValidationFile CLI signal handling', () => {
       await fs.rm(tmpRoot, { recursive: true, force: true });
     }
   });
+
+  it('preserves quoted and empty arguments and spaced env values across the forge subprocess', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'gen-val-argv-env-'));
+    const workdir = path.join(tmpRoot, 'evm');
+    const captureFile = path.join(tmpRoot, 'captured.json');
+    const captureScript = path.join(tmpRoot, 'capture.cjs');
+    await fs.mkdir(workdir, { recursive: true });
+    await fs.writeFile(
+      captureScript,
+      [
+        "const fs = require('fs');",
+        'fs.writeFileSync(',
+        '  process.env.CAPTURE_FILE,',
+        '  JSON.stringify({',
+        '    argv: process.argv.slice(2),',
+        '    note: process.env.NOTE,',
+        '    empty: process.env.EMPTY,',
+        '    recordStateDiff: process.env.RECORD_STATE_DIFF,',
+        '  })',
+        ');',
+        'process.exit(1);',
+      ].join('\n')
+    );
+    const shimPath = await writeFakeForgeShim(
+      tmpRoot,
+      `#!/bin/sh\nexec "${process.execPath}" "${captureScript}" "$@"\n`
+    );
+
+    try {
+      const cli = spawn(
+        'node',
+        [
+          '--import',
+          'tsx',
+          GEN_VALIDATION_SCRIPT,
+          '--rpc-url',
+          'http://127.0.0.1:8545',
+          '--workdir',
+          workdir,
+          '--forge-cmd',
+          "NOTE='hello world' EMPTY='' forge script Test --sig 'run(uint256, address)' '' -- -100",
+        ],
+        {
+          stdio: ['ignore', 'pipe', 'pipe'],
+          env: { ...process.env, PATH: shimPath, CAPTURE_FILE: captureFile },
+        }
+      );
+
+      const exit = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+        resolve => cli.once('close', (code, signal) => resolve({ code, signal }))
+      );
+
+      expect(exit.code).toBe(1);
+      const captured = JSON.parse(await fs.readFile(captureFile, 'utf8'));
+      expect(captured).toEqual({
+        argv: ['script', 'Test', '--sig', 'run(uint256, address)', '', '--', '-100'],
+        note: 'hello world',
+        empty: '',
+        recordStateDiff: 'true',
+      });
+    } finally {
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
 });
