@@ -20,16 +20,12 @@ const config = {
   skipTaskOriginValidation: true,
 };
 
+const mockSimulate = jest.fn<(...args: unknown[]) => Promise<unknown>>();
+
 jest.unstable_mockModule('../state-diff', () => ({
   StateDiffClient: class {
-    async simulate() {
-      return {
-        result: {
-          stateOverrides: [],
-          stateChanges: [],
-          expectedDomainAndMessageHashes: hashes,
-        },
-      };
+    simulate(...args: unknown[]) {
+      return mockSimulate(...args);
     }
   },
 }));
@@ -49,6 +45,13 @@ describe('validateUpgrade', () => {
     fixtureRoot = await fs.realpath(
       await fs.mkdtemp(path.join(os.tmpdir(), 'validation-service-'))
     );
+    mockSimulate.mockResolvedValue({
+      result: {
+        stateOverrides: [],
+        stateChanges: [],
+        expectedDomainAndMessageHashes: hashes,
+      },
+    });
     configPath = path.join(
       fixtureRoot,
       'active/evm/tasks',
@@ -163,5 +166,38 @@ describe('validateUpgrade', () => {
     } finally {
       log.mockRestore();
     }
+  });
+
+  it('forwards AbortSignal to simulate and propagates rejections without console.error noise', async () => {
+    await fs.writeFile(configPath, JSON.stringify(config));
+    const controller = new AbortController();
+    const errorSpy = jest.spyOn(console, 'error').mockImplementation(() => {});
+    mockSimulate.mockRejectedValueOnce(new Error('Command "forge" was aborted.'));
+
+    try {
+      await expect(validateUpgrade({ ...opts, signal: controller.signal })).rejects.toThrow(
+        /was aborted/
+      );
+      expect(mockSimulate).toHaveBeenLastCalledWith(
+        config.rpcUrl,
+        ['forge', 'script', 'Test'],
+        expect.any(String),
+        { signal: controller.signal }
+      );
+      expect(errorSpy).not.toHaveBeenCalled();
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it('aborts early before loading or simulating when signal is already aborted', async () => {
+    mockSimulate.mockClear();
+    const controller = new AbortController();
+    controller.abort();
+
+    await expect(validateUpgrade({ ...opts, signal: controller.signal })).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    expect(mockSimulate).not.toHaveBeenCalled();
   });
 });

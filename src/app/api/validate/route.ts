@@ -1,5 +1,7 @@
 import { validateUpgrade } from '@/lib/validation-service';
 import { TaskCatalogError, TASK_CATALOG_ERROR_STATUS } from '@/lib/task-catalog';
+import { SimulationInProgressError } from '@/lib/state-diff';
+import { isAbortError } from '@/lib/abort';
 import { NextRequest, NextResponse } from 'next/server';
 import { NetworkType } from '@/lib/types';
 
@@ -41,10 +43,21 @@ export async function POST(req: NextRequest) {
       upgradeId: trimmedUpgradeId,
       network: normalizedNetwork as NetworkType,
       taskConfigFileName: trimmedUserType,
+      signal: req.signal,
     });
 
     return NextResponse.json({ success: true, data: validationResult }, { status: 200 });
   } catch (error) {
+    if (
+      req.signal.aborted &&
+      (isAbortError(error) || (error !== undefined && error === req.signal.reason))
+    ) {
+      console.info('Validation aborted by client');
+      return NextResponse.json({ error: 'Request aborted' }, { status: 499 });
+    }
+    if (error instanceof SimulationInProgressError) {
+      return NextResponse.json({ error: error.message }, { status: 409 });
+    }
     console.error('Validation failed:', error);
     if (error instanceof TaskCatalogError) {
       return NextResponse.json(
