@@ -1,10 +1,10 @@
 import { StateDiffClient } from '@/lib/state-diff';
+import { parseForgeCommand } from '@/lib/forge-command';
 import { runWithShutdownSignals } from '@/lib/shutdown-signals';
 import { L2GasEstimator } from '@/lib/l2-gas-estimator';
 import { writeFileSync, mkdirSync } from 'fs';
 import path from 'path';
 import { parseArgs } from 'node:util';
-import { parse as shellParse } from 'shell-quote';
 import { generateDeviceCertificate } from './genTaskOriginSig';
 
 function printUsage(): void {
@@ -105,22 +105,19 @@ async function main() {
     return;
   }
 
-  const tokens = shellParse(forgeCmdFlag);
-  const forgeCmdParts: string[] = tokens.map(t => {
-    if (typeof t !== 'string') {
-      throw new Error(
-        'Unsupported shell token in --forge-cmd. Please provide a simple quoted command string.'
-      );
-    }
-    return t;
-  });
+  const { parts: forgeCmdParts } = parseForgeCommand(forgeCmdFlag);
 
   // If L2 gas estimation is enabled, ensure -vvvv flag is present for event output
   if (estimateL2Gas) {
-    const hasVerboseFlag = forgeCmdParts.some(part => part === '-vvvv' || part === '-vvvvv');
+    const scriptArgsStart = forgeCmdParts.indexOf('script') + 1;
+    const doubleDashIdx = forgeCmdParts.indexOf('--', scriptArgsStart);
+    const flagsEnd = doubleDashIdx === -1 ? forgeCmdParts.length : doubleDashIdx;
+    const hasVerboseFlag = forgeCmdParts
+      .slice(scriptArgsStart, flagsEnd)
+      .some(part => part === '-vvvv' || part === '-vvvvv');
     if (!hasVerboseFlag) {
       console.log('📝 Adding -vvvv flag to forge command for event output');
-      forgeCmdParts.push('-vvvv');
+      forgeCmdParts.splice(flagsEnd, 0, '-vvvv');
     }
   }
 

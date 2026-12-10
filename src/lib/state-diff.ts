@@ -14,6 +14,7 @@ import { BalanceChange, StateChange, StateOverride, TaskConfig } from './types/i
 import contractsCfg from './config/contracts.json';
 import { createAbortError } from './abort';
 import { assertRealPathWithinDir } from './path-validation';
+import { formatForgeCommand, validateForgeCommandParts } from './forge-command';
 import { buildSafeTxTypedData, type SafeTxTypedData } from './safe-typed-data';
 import { runCommand as runSubprocess, tailOutput, type RunCommandResult } from './subprocess';
 
@@ -142,7 +143,7 @@ export class StateDiffClient {
 
   async simulate(
     rpcUrl: string,
-    forgeCmdParts: string[],
+    forgeCmdParts: readonly string[],
     workdir: string,
     options?: { signal?: AbortSignal }
   ): Promise<{
@@ -152,7 +153,7 @@ export class StateDiffClient {
   }> {
     // Validate workdir (including resolved symlinks) to prevent path traversal attacks
     const realWorkdir = await assertRealPathWithinDir(workdir, this.allowedDir);
-    const { command, args, env: envAssignments } = this.extractCommandDetails(forgeCmdParts);
+    const { command, args, env: envAssignments } = validateForgeCommandParts(forgeCmdParts);
     const stateDiffPath = this.stateDiffFilePath(realWorkdir);
 
     if (options?.signal?.aborted) {
@@ -168,7 +169,7 @@ export class StateDiffClient {
       await this.deleteFile(stateDiffPath);
       shouldCleanup = true;
 
-      const cmd = forgeCmdParts.join(' ');
+      const cmd = formatForgeCommand(forgeCmdParts);
       console.log(`🔧 Running forge in ${realWorkdir}: ${cmd}`);
 
       const spawnEnv = { ...process.env, ...envAssignments, RECORD_STATE_DIFF: 'true' };
@@ -294,41 +295,6 @@ export class StateDiffClient {
       }
       throw err;
     }
-  }
-
-  private extractCommandDetails(commandParts: string[]): {
-    command: string;
-    args: string[];
-    env: Record<string, string>;
-  } {
-    if (commandParts.length === 0) {
-      throw new Error('StateDiffClient::extractCommandDetails: No command provided to execute.');
-    }
-
-    const envAssignments: Record<string, string> = {};
-    let index = 0;
-
-    const assignmentRegex = /^[A-Za-z_][A-Za-z0-9_]*=/;
-
-    while (index < commandParts.length && assignmentRegex.test(commandParts[index])) {
-      const token = commandParts[index];
-      const eqIdx = token.indexOf('=');
-      const key = token.slice(0, eqIdx);
-      const value = token.slice(eqIdx + 1);
-      envAssignments[key] = value;
-      index += 1;
-    }
-
-    if (index >= commandParts.length) {
-      throw new Error(
-        'StateDiffClient::extractCommandDetails: Command missing after environment assignments.'
-      );
-    }
-
-    const command = commandParts[index];
-    const args = commandParts.slice(index + 1);
-
-    return { command, args, env: envAssignments };
   }
 
   private stateDiffFilePath(workdir: string): string {

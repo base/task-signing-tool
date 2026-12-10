@@ -3,7 +3,7 @@ import { promises as fs } from 'fs';
 import http from 'http';
 import os from 'os';
 import path from 'path';
-import { Address, Hex } from 'viem';
+import { Address, encodeAbiParameters, Hex } from 'viem';
 import {
   addressMappingSlot,
   arrayDataSlot,
@@ -611,20 +611,24 @@ describe('StateDiffClient.simulate locking, containment, and cleanup', () => {
     const evmDir = path.join(tmpRoot, 'evm');
     await fs.mkdir(evmDir, { recursive: true });
     const stateDiffFile = path.join(evmDir, 'stateDiff.json');
+    const binDir = path.join(tmpRoot, 'bin');
+    const fakeForgePath = path.join(binDir, 'forge');
     const readyFile = path.join(tmpRoot, 'ready');
+    const originalPath = process.env.PATH ?? '';
+    await fs.mkdir(binDir, { recursive: true });
+    await fs.writeFile(
+      fakeForgePath,
+      '#!/bin/sh\nprintf "{}" > stateDiff.json\n: > "$3.tmp"\nmv "$3.tmp" "$3"\nsleep 60\n',
+      { mode: 0o755 }
+    );
+    process.env.PATH = `${binDir}${path.delimiter}${originalPath}`;
     const controller = new AbortController();
     const client = new StateDiffClient(0, tmpRoot);
 
     try {
       const runPromise = client.simulate(
         'http://127.0.0.1:8545',
-        [
-          '/bin/sh',
-          '-c',
-          'printf "{}" > stateDiff.json && : > "$1.tmp" && mv "$1.tmp" "$1" && sleep 60',
-          '_',
-          readyFile,
-        ],
+        ['forge', 'script', 'Test', readyFile],
         evmDir,
         { signal: controller.signal }
       );
@@ -649,6 +653,7 @@ describe('StateDiffClient.simulate locking, containment, and cleanup', () => {
         spy.mockRestore();
       }
     } finally {
+      process.env.PATH = originalPath;
       await fs.rm(tmpRoot, { recursive: true, force: true });
     }
   });
@@ -784,6 +789,115 @@ describe('StateDiffClient.simulate locking, containment, and cleanup', () => {
     } finally {
       spy.mockRestore();
       warnSpy.mockRestore();
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects disallowed forge commands before spawning or acquiring the simulation lock', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'state-diff-cmd-validate-'));
+    const evmDir = path.join(tmpRoot, 'evm');
+    await fs.mkdir(evmDir, { recursive: true });
+    const client = new StateDiffClient(0, tmpRoot);
+    const spy = spyRunCommand(client);
+
+    try {
+      await expect(
+        client.simulate('http://127.0.0.1:8545', ['bash', '-c', 'id'], evmDir)
+      ).rejects.toThrow(/Disallowed command/);
+      await expect(
+        client.simulate(
+          'http://127.0.0.1:8545',
+          ['forge', 'script', 'A', '--mnemonics', 'x'],
+          evmDir
+        )
+      ).rejects.toThrow(/not allowed/);
+      await expect(
+        client.simulate('http://127.0.0.1:8545', ['PATH=/tmp', 'forge', 'script', 'A'], evmDir)
+      ).rejects.toThrow(/Environment variable "PATH" is not allowed/);
+      expect(spy).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves quoted command formatting in result.cmd via formatForgeCommand', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'state-diff-cmd-format-'));
+    const evmDir = path.join(tmpRoot, 'evm');
+    await fs.mkdir(evmDir, { recursive: true });
+    const stateDiffFile = path.join(evmDir, 'stateDiff.json');
+    const client = new StateDiffClient(0, tmpRoot);
+    const server = http.createServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: '0x1' }));
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const address = server.address();
+    if (!address || typeof address === 'string') {
+      throw new Error('Failed to bind local test HTTP server');
+    }
+    const rpcUrl = `http://127.0.0.1:${address.port}`;
+    const emptyArray = encodeAbiParameters([{ type: 'bytes[]' }], [[]]);
+    const emptyOverrides = encodeAbiParameters(
+      [
+        {
+          type: 'tuple',
+          components: [
+            { name: 'from', type: 'address' },
+            { name: 'to', type: 'address' },
+            { name: 'data', type: 'bytes' },
+            {
+              name: 'stateOverrides',
+              type: 'tuple[]',
+              components: [
+                { name: 'contractAddress', type: 'address' },
+                {
+                  name: 'overrides',
+                  type: 'tuple[]',
+                  components: [
+                    { name: 'key', type: 'bytes32' },
+                    { name: 'value', type: 'bytes32' },
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+      [
+        {
+          from: '0x0000000000000000000000000000000000000001',
+          to: '0x0000000000000000000000000000000000000002',
+          data: '0x',
+          stateOverrides: [],
+        },
+      ]
+    );
+    const spy = spyRunCommand(client).mockImplementation(async () => {
+      await fs.writeFile(
+        stateDiffFile,
+        JSON.stringify({
+          targetSafe: '0x0000000000000000000000000000000000000001',
+          dataToSign: `0x1901${'a'.repeat(64)}${'b'.repeat(64)}`,
+          stateDiff: emptyArray,
+          preimages: emptyArray,
+          overrides: emptyOverrides,
+        })
+      );
+      return mockResult({ code: 0 });
+    });
+
+    try {
+      const { result } = await client.simulate(
+        rpcUrl,
+        ['NOTE=hello world', 'forge', 'script', 'Test', '--sig', 'run(uint256, address)'],
+        evmDir
+      );
+      expect(result.cmd).toBe("NOTE='hello world' forge script Test --sig 'run(uint256, address)'");
+    } finally {
+      spy.mockRestore();
+      server.closeAllConnections();
+      await new Promise<void>(resolve => server.close(() => resolve()));
       await fs.rm(tmpRoot, { recursive: true, force: true });
     }
   });

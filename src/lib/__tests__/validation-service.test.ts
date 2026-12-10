@@ -200,4 +200,51 @@ describe('validateUpgrade', () => {
     });
     expect(mockSimulate).not.toHaveBeenCalled();
   });
+
+  it('parses quoted forge script arguments before passing them to simulate', async () => {
+    mockSimulate.mockClear();
+    await fs.writeFile(
+      configPath,
+      JSON.stringify({
+        ...config,
+        cmd: `L2_GAS_LIMIT=1000 forge script Test --sig 'run(uint256, address)' --sender 0x1234`,
+      })
+    );
+
+    await validateUpgrade(opts);
+
+    expect(mockSimulate).toHaveBeenCalledWith(
+      config.rpcUrl,
+      [
+        'L2_GAS_LIMIT=1000',
+        'forge',
+        'script',
+        'Test',
+        '--sig',
+        'run(uint256, address)',
+        '--sender',
+        '0x1234',
+      ],
+      expect.any(String),
+      undefined
+    );
+  });
+
+  it('rejects disallowed forge commands as an invalid profile before invoking simulate', async () => {
+    mockSimulate.mockClear();
+    await fs.writeFile(
+      configPath,
+      JSON.stringify({
+        ...config,
+        cmd: 'forge script Test --ffi',
+      })
+    );
+
+    await expect(validateUpgrade(opts)).rejects.toMatchObject({
+      name: 'TaskCatalogError',
+      kind: 'invalid-profile',
+      message: expect.stringMatching(/--ffi/),
+    });
+    expect(mockSimulate).not.toHaveBeenCalled();
+  });
 });

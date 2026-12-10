@@ -9,6 +9,14 @@ import { waitForFile, waitForPidFile, waitForProcessExit } from '@/lib/__tests__
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const GEN_VALIDATION_SCRIPT = path.resolve(__dirname, '../scripts/genValidationFile.ts');
 
+async function writeFakeForgeShim(tmpRoot: string, body: string): Promise<string> {
+  const binDir = path.join(tmpRoot, 'bin');
+  const forgePath = path.join(binDir, 'forge');
+  await fs.mkdir(binDir, { recursive: true });
+  await fs.writeFile(forgePath, body, { mode: 0o755 });
+  return `${binDir}${path.delimiter}${process.env.PATH ?? ''}`;
+}
+
 describe('genValidationFile CLI signal handling', () => {
   it('gracefully aborts forge on SIGINT, cleans up stateDiff.json, and exits 130', async () => {
     const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'gen-val-sigint-'));
@@ -18,7 +26,11 @@ describe('genValidationFile CLI signal handling', () => {
     await fs.mkdir(workdir, { recursive: true });
 
     let grandchildPid: number | undefined;
-    const forgeCmd = `/bin/sh -c 'printf "{}" > stateDiff.json; sleep 60 & echo $! > "$PID_FILE.tmp" && mv "$PID_FILE.tmp" "$PID_FILE"; wait'`;
+    const shimPath = await writeFakeForgeShim(
+      tmpRoot,
+      '#!/bin/sh\nprintf "{}" > stateDiff.json\nsleep 60 &\necho $! > "$PID_FILE.tmp" && mv "$PID_FILE.tmp" "$PID_FILE"\nwait\n'
+    );
+    const forgeCmd = 'forge script Test';
     const cli = spawn(
       'node',
       [
@@ -32,7 +44,10 @@ describe('genValidationFile CLI signal handling', () => {
         '--forge-cmd',
         forgeCmd,
       ],
-      { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, PID_FILE: pidFile } }
+      {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...process.env, PATH: shimPath, PID_FILE: pidFile },
+      }
     );
 
     let stderr = '';
@@ -71,10 +86,10 @@ describe('genValidationFile CLI signal handling', () => {
     const workdir = path.join(tmpRoot, 'evm');
     const pidFile = path.join(tmpRoot, 'grandchild.pid');
     const termFile = path.join(tmpRoot, 'term.seen');
-    const scriptFile = path.join(tmpRoot, 'hang.cjs');
     await fs.mkdir(workdir, { recursive: true });
     // Record receipt of SIGTERM from the first SIGINT while keeping both child and grandchild alive
     // inside the 5s killGraceMs window so the second SIGINT fires deterministically.
+    const scriptFile = path.join(tmpRoot, 'hang.cjs');
     await fs.writeFile(
       scriptFile,
       [
@@ -90,6 +105,10 @@ describe('genValidationFile CLI signal handling', () => {
         'setInterval(() => {}, 60000);',
       ].join('\n')
     );
+    const shimPath = await writeFakeForgeShim(
+      tmpRoot,
+      `#!/bin/sh\nexec "${process.execPath}" "${scriptFile}"\n`
+    );
 
     let grandchildPid: number | undefined;
     const cli = spawn(
@@ -103,11 +122,11 @@ describe('genValidationFile CLI signal handling', () => {
         '--workdir',
         workdir,
         '--forge-cmd',
-        `node "${scriptFile}"`,
+        'forge script Test',
       ],
       {
         stdio: ['ignore', 'pipe', 'pipe'],
-        env: { ...process.env, PID_FILE: pidFile, TERM_FILE: termFile },
+        env: { ...process.env, PATH: shimPath, PID_FILE: pidFile, TERM_FILE: termFile },
       }
     );
 
@@ -136,6 +155,45 @@ describe('genValidationFile CLI signal handling', () => {
           // Already terminated.
         }
       }
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects disallowed --forge-cmd arguments with a non-zero exit code', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'gen-val-disallowed-'));
+    const workdir = path.join(tmpRoot, 'evm');
+    await fs.mkdir(workdir, { recursive: true });
+
+    try {
+      const cli = spawn(
+        'node',
+        [
+          '--import',
+          'tsx',
+          GEN_VALIDATION_SCRIPT,
+          '--rpc-url',
+          'http://127.0.0.1:8545',
+          '--workdir',
+          workdir,
+          '--forge-cmd',
+          'forge script Test --ffi',
+        ],
+        { stdio: ['ignore', 'pipe', 'pipe'] }
+      );
+
+      let stderr = '';
+      cli.stderr.setEncoding('utf8');
+      cli.stderr.on('data', (chunk: string) => {
+        stderr += chunk;
+      });
+
+      const exit = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+        resolve => cli.once('close', (code, signal) => resolve({ code, signal }))
+      );
+
+      expect(exit.code).toBe(1);
+      expect(stderr).toContain('Flag "--ffi" is not allowed');
+    } finally {
       await fs.rm(tmpRoot, { recursive: true, force: true });
     }
   });

@@ -66,3 +66,12 @@ it('formats the exact failure summary', () => {
     '❌ Configuration has errors\n\nErrors (1):\n  • task.name: Required'
   );
 });
+
+it('rejects disallowed forge commands on the cmd path', () => {
+  const result = parseFromString(JSON.stringify({ ...config, cmd: 'forge script Test --ffi' }));
+  expect(result.success).toBe(false);
+  if (result.success) throw new Error('Expected parsing to fail');
+  expect(result.zodError.issues).toEqual([
+    expect.objectContaining({ path: ['cmd'], message: expect.stringMatching(/--ffi/) }),
+  ]);
+});
