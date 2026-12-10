@@ -1,7 +1,12 @@
 import { useState } from 'react';
 import { ArrowRight, Lightbulb, XCircle } from 'lucide-react';
 import type { SafeTxTypedData } from '@/lib/safe-typed-data';
-import type { HardwareWallet, SigningResult } from '@/lib/types/signing';
+import {
+  EIP712SIGN_INSTALL_HINT,
+  EIP712SIGN_NOT_FOUND_ERROR,
+  type HardwareWallet,
+  type SigningResult,
+} from '@/lib/types/signing';
 import { Card } from './ui/Card';
 import { Button } from './ui/Button';
 import { Badge } from './ui/Badge';
@@ -40,8 +45,6 @@ const DEVICE_CHECKLISTS: Record<HardwareWallet, string[]> = {
     'Before confirming, check the message hash on the device matches the Message Hash below',
   ],
 };
-
-const INSTALL_HINT = 'make install-eip712sign';
 
 async function submitSignatureRequest(payload: {
   device: HardwareWallet;
@@ -271,9 +274,9 @@ export function HardwareSigning({
                   <div>
                     <p className="text-sm font-bold text-[var(--cds-error)] mb-1">Signing Error</p>
                     <p className="text-sm text-red-700 mb-2">{errorMessage}</p>
-                    {errorMessage.includes('not found') && (
+                    {errorMessage === EIP712SIGN_NOT_FOUND_ERROR && (
                       <div className="text-xs bg-white/50 p-2 rounded border border-red-100 inline-block font-mono text-red-800">
-                        {INSTALL_HINT}
+                        {EIP712SIGN_INSTALL_HINT}
                       </div>
                     )}
                   </div>

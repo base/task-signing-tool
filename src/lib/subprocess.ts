@@ -29,6 +29,13 @@ export type RunCommandResult = {
 
 type TerminationReason = 'timeout' | 'abort';
 
+export class CommandTimeoutError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'CommandTimeoutError';
+  }
+}
+
 function killProcessTree(child: ChildProcess, signal: NodeJS.Signals): void {
   if (process.platform !== 'win32' && child.pid) {
     try {
@@ -136,7 +143,7 @@ function formatTerminationError(
   if (reason === 'abort') {
     return createAbortError(message, abortCause !== undefined ? { cause: abortCause } : undefined);
   }
-  return new Error(message);
+  return new CommandTimeoutError(message);
 }
 
 /**
