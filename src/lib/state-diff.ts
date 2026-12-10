@@ -313,10 +313,14 @@ export class StateDiffClient {
   ): Promise<void> {
     const scriptFile = extractScriptFilePath(scriptTarget);
     const realAllowedDir = await fs.realpath(this.allowedDir);
-    const resolvedScript = path.resolve(realWorkdir, scriptFile);
-    assertWithinDir(resolvedScript, realAllowedDir);
+    assertWithinDir(path.resolve(realWorkdir, scriptFile), realAllowedDir);
+    // Resolve the unnormalized relative path so symlink + `..` segments (e.g. `link/../Evil.s.sol`)
+    // follow symlinks the way the OS kernel does rather than collapsing lexically before realpath.
+    const rawScriptPath = realWorkdir.endsWith(path.sep)
+      ? `${realWorkdir}${scriptFile}`
+      : `${realWorkdir}${path.sep}${scriptFile}`;
     try {
-      const realScript = await fs.realpath(resolvedScript);
+      const realScript = await fs.realpath(rawScriptPath);
       assertWithinDir(realScript, realAllowedDir);
     } catch (err: unknown) {
       if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {

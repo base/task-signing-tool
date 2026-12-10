@@ -180,6 +180,18 @@ describe('parseForgeCommand, validateForgeCommandParts, and formatForgeCommand',
       parts: ['forge', 'script', 'Test', '-vvvv', '--', '-vvvv'],
       added: true,
     });
+
+    const upgradedSingle = parseForgeCommand('forge script -vv Test');
+    expect(ensureForgeVerbosity(upgradedSingle, 4)).toEqual({
+      parts: ['forge', 'script', '-vvvv', 'Test'],
+      added: true,
+    });
+
+    const upgradedSplit = parseForgeCommand('forge script -v -v Test');
+    expect(ensureForgeVerbosity(upgradedSplit, 4)).toEqual({
+      parts: ['forge', 'script', '-v', '-vvv', 'Test'],
+      added: true,
+    });
   });
 
   it.each([
@@ -269,6 +281,13 @@ describe('parseForgeCommand, validateForgeCommandParts, and formatForgeCommand',
     '--broadcast',
     '--broadcast=true',
     '--resume',
+    '--legacy',
+    '--slow',
+    '--batch-size',
+    '--gas-estimate-multiplier',
+    '-g',
+    '--with-gas-price',
+    '--priority-gas-price',
     '--private-key',
     '--private-key=0xdeadbeef',
     '--private-keys',
@@ -342,6 +361,8 @@ describe('parseForgeCommand, validateForgeCommandParts, and formatForgeCommand',
     'DYLD_LIBRARY_PATH',
     'NODE_OPTIONS',
     'NODE_PATH',
+    'NODE_EXTRA_CA_CERTS',
+    'NODE_TLS_REJECT_UNAUTHORIZED',
     'MISE_CONFIG_FILE',
     'MISE_TRUSTED_CONFIG_PATHS',
     'RTX_CONFIG_FILE',
@@ -354,6 +375,13 @@ describe('parseForgeCommand, validateForgeCommandParts, and formatForgeCommand',
     'DAPP_FFI',
     'ETH_PRIVATE_KEY',
     'ETH_KEYSTORE',
+    'ETH_RPC_URL',
+    'ETH_KEYSTORE_ACCOUNT',
+    'ETH_PASSWORD',
+    'ETH_FROM',
+    'ETH_GAS_PRICE',
+    'ETH_PRIORITY_GAS_PRICE',
+    'ETH_TIMEOUT',
     'ETHERSCAN_API_KEY',
     'SOLC_VERSION',
     'SVM_HOME',
@@ -411,6 +439,17 @@ describe('parseForgeCommand, validateForgeCommandParts, and formatForgeCommand',
     expect(() => validateForgeCommandParts([`${envVar}=bad`, 'forge', 'script', 'Test'])).toThrow(
       new RegExp(`Environment variable "${envVar}" is not allowed`)
     );
+  });
+
+  it('allows task-specific env vars with ETH_, VERIFIER_, and NODE_ prefixes', () => {
+    const cmd =
+      'ETH_AMOUNT=1000000000000000000 VERIFIER_ADDRESS=0x1234 NODE_OPERATOR=0x5678 forge script Test';
+    const parsed = parseForgeCommand(cmd);
+    expect(parsed.env).toEqual({
+      ETH_AMOUNT: '1000000000000000000',
+      VERIFIER_ADDRESS: '0x1234',
+      NODE_OPERATOR: '0x5678',
+    });
   });
 
   it('rejects control characters in pre-tokenized command parts', () => {

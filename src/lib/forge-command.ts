@@ -73,6 +73,34 @@ const DENIED_ENV_VARS = new Set([
   'GOBIN',
   'SOLC',
   'ETHERSCAN_API_KEY',
+  'ETH_RPC_URL',
+  'ETH_RPC_JWT_SECRET',
+  'ETH_RPC_HEADERS',
+  'ETH_PRIVATE_KEY',
+  'ETH_KEYSTORE',
+  'ETH_KEYSTORE_ACCOUNT',
+  'ETH_KEYSTORE_PATH',
+  'ETH_PASSWORD',
+  'ETH_FROM',
+  'ETH_GAS_PRICE',
+  'ETH_PRIORITY_GAS_PRICE',
+  'ETH_TIMEOUT',
+  'ETH_LEDGER',
+  'ETH_TREZOR',
+  'ETH_MNEMONIC',
+  'ETH_MNEMONIC_INDEX',
+  'ETH_HD_PATH',
+  'VERIFIER_URL',
+  'VERIFIER_API_KEY',
+  'VERIFIER_TYPE',
+  'NODE_OPTIONS',
+  'NODE_PATH',
+  'NODE_EXTRA_CA_CERTS',
+  'NODE_TLS_REJECT_UNAUTHORIZED',
+  'NODE_REDIRECT_WARNINGS',
+  'NODE_V8_COVERAGE',
+  'NODE_ICU_DATA',
+  'NODE_REPL_HISTORY',
   'GCONV_PATH',
   'HOSTALIASES',
   'MALLOC_TRACE',
@@ -94,21 +122,18 @@ const DENIED_ENV_VAR_PREFIXES = [
   'RTX_',
   'ASDF_',
   'XDG_',
-  'NODE_',
   'GIT_',
   'CARGO_',
   'RUST',
   'DAPP_',
   'FOUNDRY_',
   'FORGE_',
-  'ETH_',
   'SOLC_',
   'SVM_',
   'AWS_',
   'GCP_',
   'GOOGLE_',
   'TURNKEY_',
-  'VERIFIER_',
   'PYTHON',
   'PERL',
   'RUBY',
@@ -125,8 +150,6 @@ const ALLOWED_RPC_PROTOCOLS = new Set(['http:', 'https:', 'ws:', 'wss:']);
  */
 const ALLOWED_BOOLEAN_FLAGS = new Set([
   '--json',
-  '--legacy',
-  '--slow',
   '--non-interactive',
   '--no-storage-caching',
   '--no-rpc-rate-limit',
@@ -173,11 +196,7 @@ const ALLOWED_VALUE_FLAGS = new Set([
   '--chain-id',
   '--evm-version',
   '--optimizer-runs',
-  '--gas-estimate-multiplier',
-  '-g',
   '--gas-price',
-  '--with-gas-price',
-  '--priority-gas-price',
   '--block-base-fee-per-gas',
   '--base-fee',
   '--block-timestamp',
@@ -195,7 +214,6 @@ const ALLOWED_VALUE_FLAGS = new Set([
   '--threads',
   '--jobs',
   '-j',
-  '--batch-size',
   '--color',
   '--ignored-error-codes',
 ]);
@@ -560,9 +578,11 @@ export function ensureForgeVerbosity(
   const flagsEnd = doubleDashIdx === -1 ? parsed.parts.length : doubleDashIdx;
 
   let verbosity = 0;
+  let lastVerbosityIdx = -1;
   for (let i = scriptArgsStart; i < flagsEnd; i += 1) {
     if (VERBOSITY_FLAG_REGEX.test(parsed.parts[i])) {
       verbosity += parsed.parts[i].length - 1;
+      lastVerbosityIdx = i;
     }
   }
 
@@ -571,7 +591,13 @@ export function ensureForgeVerbosity(
   }
 
   const nextParts = [...parsed.parts];
-  nextParts.splice(flagsEnd, 0, `-${'v'.repeat(minLevel)}`);
+  const deficit = minLevel - verbosity;
+  if (lastVerbosityIdx !== -1) {
+    const existing = nextParts[lastVerbosityIdx].length - 1;
+    nextParts[lastVerbosityIdx] = `-${'v'.repeat(existing + deficit)}`;
+  } else {
+    nextParts.splice(flagsEnd, 0, `-${'v'.repeat(minLevel)}`);
+  }
   return { parts: nextParts, added: true };
 }
 

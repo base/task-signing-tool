@@ -1,5 +1,6 @@
 import { StateDiffClient } from '@/lib/state-diff';
 import { ensureForgeVerbosity, parseForgeCommand } from '@/lib/forge-command';
+import { findContractDeploymentsRootFrom } from '@/lib/task-catalog';
 import { runWithShutdownSignals } from '@/lib/shutdown-signals';
 import { L2GasEstimator } from '@/lib/l2-gas-estimator';
 import { writeFileSync, mkdirSync } from 'fs';
@@ -112,16 +113,13 @@ async function main() {
   if (estimateL2Gas) {
     const withVerbosity = ensureForgeVerbosity(parsedForgeCmd, 4);
     if (withVerbosity.added) {
-      console.log('📝 Adding -vvvv flag to forge command for event output');
+      console.log('📝 Ensuring -vvvv verbosity on forge command for event output');
     }
     forgeCmdParts = withVerbosity.parts;
   }
 
   // Standby tasks live under `<repo>/standby/evm/...` and are run with `--workdir <repo>/active/evm`.
-  const allowedDir =
-    path.basename(workdir) === 'evm' && path.basename(path.dirname(workdir)) === 'active'
-      ? path.resolve(workdir, '../..')
-      : workdir;
+  const allowedDir = findContractDeploymentsRootFrom(workdir) ?? workdir;
 
   const sdc = new StateDiffClient(ledgerId, allowedDir);
   const sim = await runWithShutdownSignals(signal =>

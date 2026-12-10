@@ -917,6 +917,10 @@ describe('StateDiffClient.simulate locking, containment, and cleanup', () => {
     await fs.symlink(outsideScript, symlinkScript);
     const extensionlessSymlink = path.join(evmDir, 'EvilLink');
     await fs.symlink(outsideScript, extensionlessSymlink);
+    const outsideSubDir = path.join(outsideDir, 'sub');
+    await fs.mkdir(outsideSubDir, { recursive: true });
+    const symlinkSubDir = path.join(evmDir, 'link');
+    await fs.symlink(outsideSubDir, symlinkSubDir);
 
     const client = new StateDiffClient(0, tmpRoot);
     const spy = spyRunCommand(client).mockResolvedValue(mockResult({ stderr: 'reached-spawn' }));
@@ -940,6 +944,14 @@ describe('StateDiffClient.simulate locking, containment, and cleanup', () => {
 
       await expect(
         client.simulate('http://127.0.0.1:8545', ['forge', 'script', 'EvilLink:Evil'], evmDir)
+      ).rejects.toThrow(/Path traversal detected/);
+
+      await expect(
+        client.simulate(
+          'http://127.0.0.1:8545',
+          ['forge', 'script', 'link/../Evil.s.sol:Evil'],
+          evmDir
+        )
       ).rejects.toThrow(/Path traversal detected/);
 
       expect(spy).not.toHaveBeenCalled();

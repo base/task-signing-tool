@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from '@jest/globals';
 import {
   createTaskCatalog,
   defaultTaskCatalog,
+  findContractDeploymentsRootFrom,
   resetContractDeploymentsRootCacheForTests,
   TaskCatalogError,
 } from '../task-catalog';
@@ -34,6 +35,18 @@ it('discovers the default root from cwd and caches the catalog across cwd change
   expect(await fs.realpath(catalog.root)).toBe(await fs.realpath(tempDir));
   process.chdir(originalCwd);
   expect(defaultTaskCatalog()).toBe(catalog);
+});
+
+it('finds the contract-deployments root from a starting dir only when active/evm/tasks exists', async () => {
+  const evmDir = path.join(tempDir, 'active', 'evm');
+  await fs.mkdir(evmDir, { recursive: true });
+  expect(findContractDeploymentsRootFrom(evmDir)).toBeNull();
+
+  await fs.mkdir(path.join(evmDir, 'tasks'), { recursive: true });
+  expect(findContractDeploymentsRootFrom(evmDir)).toBe(path.resolve(tempDir));
+  expect(findContractDeploymentsRootFrom(path.join(tempDir, 'standby', 'evm'))).toBe(
+    path.resolve(tempDir)
+  );
 });
 
 describe('loadProfile', () => {
