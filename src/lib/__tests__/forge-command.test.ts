@@ -76,7 +76,7 @@ describe('parseForgeCommand, validateForgeCommandParts, and formatForgeCommand',
       '--sender',
       '0x2c1475476B586d66a85bC65A5aB396BBbAa4f3aD',
     ]);
-    expect(formatForgeCommand(parsed.parts)).toBe(cmd);
+    expect(formatForgeCommand(parsed)).toBe(cmd);
   });
 
   it('allows safe simulation flags including verbosity, --json, --optimize, and -- positional args', () => {
@@ -99,11 +99,11 @@ describe('parseForgeCommand, validateForgeCommandParts, and formatForgeCommand',
     ]);
   });
 
-  it('round-trips quoted spaces, empty string args, env values with spaces, and mid-token #', () => {
-    const cmd = `NOTE="hello world" EMPTY_ENV= forge script script/Upgrade.s.sol --sig 'run(string, string)' '' 'foo'#bar`;
+  it('round-trips quoted spaces, empty string args, env values with spaces/$, and mid-token #', () => {
+    const cmd = `NOTE="hello world" DOLLAR="$HOME" EMPTY_ENV= forge script script/Upgrade.s.sol --sig 'run(string, string)' '' 'foo'#bar`;
     const first = parseForgeCommand(cmd);
 
-    expect(first.env).toEqual({ NOTE: 'hello world', EMPTY_ENV: '' });
+    expect(first.env).toEqual({ NOTE: 'hello world', DOLLAR: '$HOME', EMPTY_ENV: '' });
     expect(first.args).toEqual([
       'script',
       'script/Upgrade.s.sol',
@@ -113,9 +113,9 @@ describe('parseForgeCommand, validateForgeCommandParts, and formatForgeCommand',
       'foo#bar',
     ]);
 
-    const formatted = formatForgeCommand(first.parts);
+    const formatted = formatForgeCommand(first);
     expect(formatted).toBe(
-      `NOTE='hello world' EMPTY_ENV= forge script script/Upgrade.s.sol --sig 'run(string, string)' '' foo#bar`
+      `NOTE='hello world' DOLLAR='$HOME' EMPTY_ENV= forge script script/Upgrade.s.sol --sig 'run(string, string)' '' foo#bar`
     );
     expect(parseForgeCommand(formatted)).toEqual(first);
   });
@@ -149,50 +149,73 @@ describe('parseForgeCommand, validateForgeCommandParts, and formatForgeCommand',
     expect(extractScriptFilePath('EvilLink:Evil')).toBe('EvilLink');
   });
 
-  it('ensures verbosity before -- without mutating parsed parts', () => {
+  it('ensures verbosity before -- without mutating parsed command', () => {
     const plain = parseForgeCommand('forge script Test -- --literal-arg');
     const withV = ensureForgeVerbosity(plain, 4);
-    expect(withV).toEqual({
-      parts: ['forge', 'script', 'Test', '-vvvv', '--', '--literal-arg'],
-      added: true,
-    });
+    expect(withV.added).toBe(true);
+    expect(withV.command.parts).toEqual([
+      'forge',
+      'script',
+      'Test',
+      '-vvvv',
+      '--',
+      '--literal-arg',
+    ]);
+    expect(withV.command.args).toEqual(['script', 'Test', '-vvvv', '--', '--literal-arg']);
     expect(plain.parts).toEqual(['forge', 'script', 'Test', '--', '--literal-arg']);
+    expect(plain.args).toEqual(['script', 'Test', '--', '--literal-arg']);
 
     const viaMise = parseForgeCommand('FOO=1 mise exec -- forge script Test -- -100');
-    expect(ensureForgeVerbosity(viaMise, 4)).toEqual({
-      parts: ['FOO=1', 'mise', 'exec', '--', 'forge', 'script', 'Test', '-vvvv', '--', '-100'],
-      added: true,
-    });
+    const viaMiseV = ensureForgeVerbosity(viaMise, 4);
+    expect(viaMiseV.added).toBe(true);
+    expect(viaMiseV.command.parts).toEqual([
+      'FOO=1',
+      'mise',
+      'exec',
+      '--',
+      'forge',
+      'script',
+      'Test',
+      '-vvvv',
+      '--',
+      '-100',
+    ]);
+    expect(viaMiseV.command.args).toEqual([
+      'exec',
+      '--',
+      'forge',
+      'script',
+      'Test',
+      '-vvvv',
+      '--',
+      '-100',
+    ]);
 
     const alreadyVerbose = parseForgeCommand('forge script -vvvv Test');
-    expect(ensureForgeVerbosity(alreadyVerbose, 4)).toEqual({
-      parts: ['forge', 'script', '-vvvv', 'Test'],
-      added: false,
-    });
+    const alreadyV = ensureForgeVerbosity(alreadyVerbose, 4);
+    expect(alreadyV.added).toBe(false);
+    expect(alreadyV.command.parts).toEqual(['forge', 'script', '-vvvv', 'Test']);
 
     const cumulativeVerbose = parseForgeCommand('forge script -vv -vv Test');
-    expect(ensureForgeVerbosity(cumulativeVerbose, 4)).toEqual({
-      parts: ['forge', 'script', '-vv', '-vv', 'Test'],
-      added: false,
-    });
+    const cumulativeV = ensureForgeVerbosity(cumulativeVerbose, 4);
+    expect(cumulativeV.added).toBe(false);
+    expect(cumulativeV.command.parts).toEqual(['forge', 'script', '-vv', '-vv', 'Test']);
 
     const verboseAfterDoubleDash = parseForgeCommand('forge script Test -- -vvvv');
-    expect(ensureForgeVerbosity(verboseAfterDoubleDash, 4)).toEqual({
-      parts: ['forge', 'script', 'Test', '-vvvv', '--', '-vvvv'],
-      added: true,
-    });
+    const afterDashV = ensureForgeVerbosity(verboseAfterDoubleDash, 4);
+    expect(afterDashV.added).toBe(true);
+    expect(afterDashV.command.parts).toEqual(['forge', 'script', 'Test', '-vvvv', '--', '-vvvv']);
 
     const upgradedSingle = parseForgeCommand('forge script -vv Test');
-    expect(ensureForgeVerbosity(upgradedSingle, 4)).toEqual({
-      parts: ['forge', 'script', '-vvvv', 'Test'],
-      added: true,
-    });
+    const upgradedSingleV = ensureForgeVerbosity(upgradedSingle, 4);
+    expect(upgradedSingleV.added).toBe(true);
+    expect(upgradedSingleV.command.parts).toEqual(['forge', 'script', '-vvvv', 'Test']);
+    expect(upgradedSingleV.command.args).toEqual(['script', '-vvvv', 'Test']);
 
     const upgradedSplit = parseForgeCommand('forge script -v -v Test');
-    expect(ensureForgeVerbosity(upgradedSplit, 4)).toEqual({
-      parts: ['forge', 'script', '-v', '-vvv', 'Test'],
-      added: true,
-    });
+    const upgradedSplitV = ensureForgeVerbosity(upgradedSplit, 4);
+    expect(upgradedSplitV.added).toBe(true);
+    expect(upgradedSplitV.command.parts).toEqual(['forge', 'script', '-v', '-vvv', 'Test']);
   });
 
   it.each([
@@ -253,6 +276,12 @@ describe('parseForgeCommand, validateForgeCommandParts, and formatForgeCommand',
     ['malformed script target missing path', 'forge script :Contract'],
     ['malformed script target missing contract', 'forge script Script.s.sol:'],
     ['malformed script target extra colon', 'forge script Script.s.sol:A:B'],
+    ['dash script target', 'forge script -'],
+    ['dash script target after --', 'forge script -- -'],
+    ['current dir script target', 'forge script .'],
+    ['parent dir script target', 'forge script ..'],
+    ['current dir with contract suffix', 'forge script .:Upgrade'],
+    ['parent dir with contract suffix', 'forge script ..:Upgrade'],
     ['local IPC path in --rpc-url', 'forge script Test --rpc-url /var/run/geth.ipc'],
     ['file URL in --rpc-url=', 'forge script Test --rpc-url=file:///etc/passwd'],
     ['bare alias in --fork-url', 'forge script Test --fork-url mainnet'],
@@ -413,6 +442,20 @@ describe('parseForgeCommand, validateForgeCommandParts, and formatForgeCommand',
     'OPENSSL_ENGINES',
     'OPENSSL_MODULES',
     'SSH_ASKPASS',
+    'ACCEPT_INVALID_CERTS',
+    'NODE_OPTIONS',
+    'NODE_EXTRA_CA_CERTS',
+    'NODE_PATH',
+    'PYTHONSTARTUP',
+    'PYTHONPATH',
+    'PYTHONHOME',
+    'PERL5OPT',
+    'PERL5LIB',
+    'RUBYOPT',
+    'RUBYLIB',
+    'TOOL_VERSIONS_FILENAME',
+    'CARGO_HOME',
+    'RUSTUP_HOME',
   ])('rejects denied env var %s', envVar => {
     const cmd = `${envVar}=bad forge script Test`;
     expect(() => parseForgeCommand(cmd)).toThrow(
@@ -448,8 +491,8 @@ describe('parseForgeCommand, validateForgeCommandParts, and formatForgeCommand',
 
   it('sets, replaces, and deduplicates env vars via setForgeCommandEnv without mutating input', () => {
     const base = parseForgeCommand("SIMULATE=1 forge script Test --sig 'run()'");
-    const added = setForgeCommandEnv(base.parts, 'L2_GAS_LIMIT', '1200000');
-    expect(added).toEqual([
+    const added = setForgeCommandEnv(base, 'L2_GAS_LIMIT', '1200000');
+    expect(added.parts).toEqual([
       'L2_GAS_LIMIT=1200000',
       'SIMULATE=1',
       'forge',
@@ -458,33 +501,43 @@ describe('parseForgeCommand, validateForgeCommandParts, and formatForgeCommand',
       '--sig',
       'run()',
     ]);
+    expect(added.env).toEqual({ SIMULATE: '1', L2_GAS_LIMIT: '1200000' });
     expect(base.parts).toEqual(['SIMULATE=1', 'forge', 'script', 'Test', '--sig', 'run()']);
+    expect(base.env).toEqual({ SIMULATE: '1' });
 
     const existing = parseForgeCommand(
       'FOO=1 L2_GAS_LIMIT=500 L2_GAS_LIMIT=600 BAR=2 forge script Test'
     );
-    const replaced = setForgeCommandEnv(existing.parts, 'L2_GAS_LIMIT', '1200000');
-    expect(replaced).toEqual(['FOO=1', 'L2_GAS_LIMIT=1200000', 'BAR=2', 'forge', 'script', 'Test']);
-    expect(parseForgeCommand(formatForgeCommand(replaced)).env).toEqual({
+    const replaced = setForgeCommandEnv(existing, 'L2_GAS_LIMIT', '1200000');
+    expect(replaced.parts).toEqual([
+      'FOO=1',
+      'L2_GAS_LIMIT=1200000',
+      'BAR=2',
+      'forge',
+      'script',
+      'Test',
+    ]);
+    expect(replaced.env).toEqual({
       FOO: '1',
       L2_GAS_LIMIT: '1200000',
       BAR: '2',
     });
+    expect(parseForgeCommand(formatForgeCommand(replaced))).toEqual(replaced);
 
-    expect(() => setForgeCommandEnv(base.parts, 'PATH', '/tmp')).toThrow(InvalidForgeCommandError);
-    expect(() => setForgeCommandEnv(base.parts, 'L2_GAS_LIMIT', '100\n200')).toThrow(
+    expect(() => setForgeCommandEnv(base, 'PATH', '/tmp')).toThrow(InvalidForgeCommandError);
+    expect(() => setForgeCommandEnv(base, 'L2_GAS_LIMIT', '100\n200')).toThrow(
       InvalidForgeCommandError
     );
   });
 
-  it('allows pinned solc commit versions, camelCase EVM versions, and safe CREATE2/compiler flags', () => {
+  it('allows relative ./ script paths, positional - after --, and safe CREATE2/compiler flags', () => {
     const cmd =
-      'FOUNDRY_SOLC_VERSION=0.8.20+commit.a1b79de6 FOUNDRY_EVM_VERSION=spuriousDragon forge script Test --always-use-create-2-factory --create2-deployer 0x4e59b44847b379578588920cA78FbF26c0B4956C --no-metadata --revert-strings default --deny warnings';
+      'FOUNDRY_SOLC_VERSION=0.8.20+commit.a1b79de6 FOUNDRY_EVM_VERSION=spuriousDragon forge script ./script/Test.s.sol:Test --always-use-create-2-factory --create2-deployer 0x4e59b44847b379578588920cA78FbF26c0B4956C --no-metadata --revert-strings default --deny warnings -- -';
     const parsed = parseForgeCommand(cmd);
     expect(parsed.env).toEqual({
       FOUNDRY_SOLC_VERSION: '0.8.20+commit.a1b79de6',
       FOUNDRY_EVM_VERSION: 'spuriousDragon',
     });
-    expect(formatForgeCommand(parsed.parts)).toBe(cmd);
+    expect(formatForgeCommand(parsed)).toBe(cmd);
   });
 });

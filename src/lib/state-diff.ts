@@ -13,7 +13,7 @@ import {
 import { BalanceChange, StateChange, StateOverride, TaskConfig } from './types/index';
 import contractsCfg from './config/contracts.json';
 import { createAbortError } from './abort';
-import { assertRealPathWithinDir, assertWithinDir } from './path-validation';
+import { assertWithinDir } from './path-validation';
 import {
   extractScriptFilePath,
   formatForgeCommand,
@@ -155,15 +155,15 @@ export class StateDiffClient {
     forgeOutput: string;
     safeTxTypedData?: SafeTxTypedData;
   }> {
+    const realAllowedDir = await fs.realpath(this.allowedDir);
     // Validate workdir (including resolved symlinks) to prevent path traversal attacks
-    const realWorkdir = await assertRealPathWithinDir(workdir, this.allowedDir);
-    const {
-      command,
-      args,
-      env: envAssignments,
-      scriptTarget,
-    } = validateForgeCommandParts(forgeCmdParts);
-    await this.assertScriptTargetWithinAllowedDir(scriptTarget, realWorkdir);
+    const realWorkdir = assertWithinDir(await fs.realpath(workdir), realAllowedDir);
+    const parsedCmd = validateForgeCommandParts(forgeCmdParts);
+    await this.assertScriptTargetWithinAllowedDir(
+      parsedCmd.scriptTarget,
+      realWorkdir,
+      realAllowedDir
+    );
     const stateDiffPath = this.stateDiffFilePath(realWorkdir);
 
     if (options?.signal?.aborted) {
@@ -179,14 +179,14 @@ export class StateDiffClient {
       await this.deleteFile(stateDiffPath);
       shouldCleanup = true;
 
-      const cmd = formatForgeCommand(forgeCmdParts);
+      const cmd = formatForgeCommand(parsedCmd);
       console.log(`🔧 Running forge in ${realWorkdir}: ${cmd}`);
 
-      const spawnEnv = { ...process.env, ...envAssignments, RECORD_STATE_DIFF: 'true' };
+      const spawnEnv = { ...process.env, ...parsedCmd.env, RECORD_STATE_DIFF: 'true' };
 
       const { stdout, stderr, stdoutTruncated, code, signal } = await this.runCommand(
-        command,
-        args,
+        parsedCmd.command,
+        parsedCmd.args,
         realWorkdir,
         FORGE_TIMEOUT_MS,
         spawnEnv,
@@ -309,10 +309,10 @@ export class StateDiffClient {
 
   private async assertScriptTargetWithinAllowedDir(
     scriptTarget: string,
-    realWorkdir: string
+    realWorkdir: string,
+    realAllowedDir: string
   ): Promise<void> {
     const scriptFile = extractScriptFilePath(scriptTarget);
-    const realAllowedDir = await fs.realpath(this.allowedDir);
     assertWithinDir(path.resolve(realWorkdir, scriptFile), realAllowedDir);
     // Resolve the unnormalized relative path so symlink + `..` segments (e.g. `link/../Evil.s.sol`)
     // follow symlinks the way the OS kernel does rather than collapsing lexically before realpath.

@@ -111,16 +111,15 @@ async function main() {
     return;
   }
 
-  const parsedForgeCmd = parseForgeCommand(forgeCmdFlag);
-  let forgeCmdParts = parsedForgeCmd.parts;
+  let forgeCmd = parseForgeCommand(forgeCmdFlag);
 
   // If L2 gas estimation is enabled, ensure -vvvv flag is present for event output
   if (estimateL2Gas) {
-    const withVerbosity = ensureForgeVerbosity(parsedForgeCmd, 4);
+    const withVerbosity = ensureForgeVerbosity(forgeCmd, 4);
     if (withVerbosity.added) {
       console.log('📝 Ensuring -vvvv verbosity on forge command for event output');
     }
-    forgeCmdParts = withVerbosity.parts;
+    forgeCmd = withVerbosity.command;
   }
 
   // Standby tasks live under `<repo>/standby/evm/...` and are run with `--workdir <repo>/active/evm`.
@@ -128,7 +127,7 @@ async function main() {
 
   const sdc = new StateDiffClient(ledgerId, allowedDir);
   const sim = await runWithShutdownSignals(signal =>
-    sdc.simulate(rpcUrl, forgeCmdParts, workdir, { signal })
+    sdc.simulate(rpcUrl, forgeCmd.parts, workdir, { signal })
   );
   if (sim.aborted) {
     console.error(`Aborted by ${sim.signal}`);
@@ -176,7 +175,7 @@ async function main() {
 
         // Set or replace L2_GAS_LIMIT in the command's env prefix so an existing assignment cannot shadow it
         const updatedCmd = formatForgeCommand(
-          setForgeCommandEnv(forgeCmdParts, 'L2_GAS_LIMIT', recommendedGasLimit.toString())
+          setForgeCommandEnv(forgeCmd, 'L2_GAS_LIMIT', recommendedGasLimit.toString())
         );
 
         resultWithL2Gas = {

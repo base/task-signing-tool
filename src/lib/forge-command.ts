@@ -73,6 +73,21 @@ const DENIED_ENV_VARS = new Set([
   'SSL_CERT_FILE',
   'SSL_CERT_DIR',
   'SSLKEYLOGFILE',
+  'ACCEPT_INVALID_CERTS',
+  // Runtime/interpreter hijack and mise toolchain resolution variables
+  'NODE_OPTIONS',
+  'NODE_EXTRA_CA_CERTS',
+  'NODE_PATH',
+  'PYTHONSTARTUP',
+  'PYTHONPATH',
+  'PYTHONHOME',
+  'PERL5OPT',
+  'PERL5LIB',
+  'RUBYOPT',
+  'RUBYLIB',
+  'TOOL_VERSIONS_FILENAME',
+  'CARGO_HOME',
+  'RUSTUP_HOME',
   // Compiler, RPC, wallet, and verifier bindings read by forge/Foundry
   'SOLC',
   'ETHERSCAN_API_KEY',
@@ -384,6 +399,12 @@ function validateScriptTarget(target: string): void {
       );
     }
   }
+  const filePart = extractScriptFilePath(target);
+  if (filePart === '-' || filePart === '.' || filePart === '..') {
+    throw new InvalidForgeCommandError(
+      `Invalid script target "${target}": must be a script path or contract name.`
+    );
+  }
 }
 
 /**
@@ -554,14 +575,14 @@ export function parseForgeCommand(cmd: string): ParsedForgeCommand {
 
 /**
  * Ensures the parsed `forge script` command has at least `minLevel` verbosity before any `--`
- * positional separator, returning a new `parts` array without mutating `parsed`.
+ * positional separator, returning a new `ParsedForgeCommand` without mutating `parsed`.
  */
 export function ensureForgeVerbosity(
   parsed: ParsedForgeCommand,
   minLevel: 1 | 2 | 3 | 4 | 5 = 4
-): { parts: string[]; added: boolean } {
-  const prefixCount = parsed.parts.length - parsed.args.length;
-  const scriptArgsStart = prefixCount + (parsed.command === 'mise' ? 4 : 1);
+): { command: ParsedForgeCommand; added: boolean } {
+  const envCount = parsed.parts.length - parsed.args.length - 1;
+  const scriptArgsStart = envCount + 1 + (parsed.command === 'mise' ? 4 : 1);
   const doubleDashIdx = parsed.parts.indexOf('--', scriptArgsStart);
   const flagsEnd = doubleDashIdx === -1 ? parsed.parts.length : doubleDashIdx;
 
@@ -575,7 +596,15 @@ export function ensureForgeVerbosity(
   }
 
   if (verbosity >= minLevel) {
-    return { parts: [...parsed.parts], added: false };
+    return {
+      command: {
+        ...parsed,
+        args: [...parsed.args],
+        env: { ...parsed.env },
+        parts: [...parsed.parts],
+      },
+      added: false,
+    };
   }
 
   const nextParts = [...parsed.parts];
@@ -586,26 +615,26 @@ export function ensureForgeVerbosity(
   } else {
     nextParts.splice(flagsEnd, 0, `-${'v'.repeat(minLevel)}`);
   }
-  return { parts: nextParts, added: true };
-}
-
-function findEnvPrefixEnd(parts: readonly string[]): number {
-  let index = 0;
-  while (index < parts.length) {
-    const eqIdx = parts[index].indexOf('=');
-    if (eqIdx <= 0 || !ENV_VAR_NAME_REGEX.test(parts[index].slice(0, eqIdx))) {
-      break;
-    }
-    index += 1;
-  }
-  return index;
+  return {
+    command: {
+      ...parsed,
+      args: nextParts.slice(envCount + 1),
+      env: { ...parsed.env },
+      parts: nextParts,
+    },
+    added: true,
+  };
 }
 
 /**
  * Sets or replaces an environment variable assignment in the leading env prefix of a validated
- * `forge script` command, returning a new `parts` array without mutating `parts`.
+ * `forge script` command, returning a new `ParsedForgeCommand` without mutating `parsed`.
  */
-export function setForgeCommandEnv(parts: readonly string[], key: string, value: string): string[] {
+export function setForgeCommandEnv(
+  parsed: ParsedForgeCommand,
+  key: string,
+  value: string
+): ParsedForgeCommand {
   if (hasDisallowedControlChar(value)) {
     throw new InvalidForgeCommandError(
       'Invalid forge command: control characters and newlines are not allowed.'
@@ -613,46 +642,51 @@ export function setForgeCommandEnv(parts: readonly string[], key: string, value:
   }
   validateEnvAssignment(key, value);
 
-  const envEnd = findEnvPrefixEnd(parts);
+  const envCount = parsed.parts.length - parsed.args.length - 1;
   const assignment = `${key}=${value}`;
   const nextEnv: string[] = [];
   let replaced = false;
 
-  for (let i = 0; i < envEnd; i += 1) {
-    const eqIdx = parts[i].indexOf('=');
-    if (parts[i].slice(0, eqIdx) === key) {
+  for (let i = 0; i < envCount; i += 1) {
+    const eqIdx = parsed.parts[i].indexOf('=');
+    if (parsed.parts[i].slice(0, eqIdx) === key) {
       if (!replaced) {
         nextEnv.push(assignment);
         replaced = true;
       }
       continue;
     }
-    nextEnv.push(parts[i]);
+    nextEnv.push(parsed.parts[i]);
   }
 
   if (!replaced) {
     nextEnv.unshift(assignment);
   }
 
-  return [...nextEnv, ...parts.slice(envEnd)];
+  return {
+    ...parsed,
+    args: [...parsed.args],
+    env: { ...parsed.env, [key]: value },
+    parts: [...nextEnv, ...parsed.parts.slice(envCount)],
+  };
 }
 
 function quoteIfNeeded(value: string, quoteEmpty: boolean, quoteLeadingHash: boolean): string {
   const needsQuote =
     (quoteEmpty && value.length === 0) ||
-    /[\s'"\\]/.test(value) ||
+    /[\s'"\\$]/.test(value) ||
     UNQUOTED_SHELL_META_REGEX.test(value) ||
     (quoteLeadingHash && value.startsWith('#'));
   return needsQuote ? `'${value.replace(/'/g, "'\\''")}'` : value;
 }
 
-export function formatForgeCommand(parts: readonly string[]): string {
-  const envEnd = findEnvPrefixEnd(parts);
+export function formatForgeCommand(parsed: ParsedForgeCommand): string {
+  const envCount = parsed.parts.length - parsed.args.length - 1;
   const formatted: string[] = [];
 
-  for (let i = 0; i < parts.length; i += 1) {
-    const part = parts[i];
-    if (i < envEnd) {
+  for (let i = 0; i < parsed.parts.length; i += 1) {
+    const part = parsed.parts[i];
+    if (i < envCount) {
       const eqIdx = part.indexOf('=');
       const key = part.slice(0, eqIdx);
       const value = part.slice(eqIdx + 1);
