@@ -14,12 +14,16 @@ import { z } from 'zod';
 // simulation into typed data and refuses to return anything whose hashes differ from the
 // hashes the signer validated.
 
-const AddressSchema = z.string().regex(/^0x[a-fA-F0-9]{40}$/, 'must be a 0x-prefixed address');
+const ADDRESS_PATTERN = /^0x[a-fA-F0-9]{40}$/;
+const UINT_PATTERN = /^\d+$/;
+const HEX_BYTES_PATTERN = /^0x([a-fA-F0-9]{2})*$/;
+
+const AddressSchema = z.string().regex(ADDRESS_PATTERN, 'must be a 0x-prefixed address');
 const UintSchema = z
   .string()
-  .regex(/^\d+$/, 'must be a decimal integer string')
+  .regex(UINT_PATTERN, 'must be a decimal integer string')
   // zod keeps running refinements after a failed regex, so guard BigInt() against non-digits.
-  .refine(v => !/^\d+$/.test(v) || BigInt(v) <= maxUint256, 'must fit in uint256');
+  .refine(v => !UINT_PATTERN.test(v) || BigInt(v) <= maxUint256, 'must fit in uint256');
 
 export const SafeTxTypedDataSchema = z
   .object({
@@ -34,7 +38,7 @@ export const SafeTxTypedDataSchema = z
       .object({
         to: AddressSchema,
         value: UintSchema,
-        data: z.string().regex(/^0x([a-fA-F0-9]{2})*$/, 'must be 0x-prefixed hex bytes'),
+        data: z.string().regex(HEX_BYTES_PATTERN, 'must be 0x-prefixed hex bytes'),
         operation: z.union([z.literal(0), z.literal(1)]),
         safeTxGas: UintSchema,
         baseGas: UintSchema,
@@ -71,7 +75,30 @@ function domainType(typedData: SafeTxTypedData) {
       ];
 }
 
-const toHexUint = (v: string) => `0x${BigInt(v).toString(16)}`;
+function requireAddress(value: string, field: string): string {
+  if (!ADDRESS_PATTERN.test(value)) {
+    throw new Error(`Invalid ${field}: must be a 0x-prefixed address`);
+  }
+  return value;
+}
+
+function requireHexBytes(value: string, field: string): string {
+  if (!HEX_BYTES_PATTERN.test(value)) {
+    throw new Error(`Invalid ${field}: must be 0x-prefixed hex bytes`);
+  }
+  return value;
+}
+
+function toHexUint(v: string): string {
+  if (!UINT_PATTERN.test(v)) {
+    throw new Error(`Invalid uint256: ${v}`);
+  }
+  const n = BigInt(v);
+  if (n > maxUint256) {
+    throw new Error('Invalid uint256: exceeds maxUint256');
+  }
+  return `0x${n.toString(16)}`;
+}
 
 /**
  * Full eth_signTypedData_v4 JSON, as consumed by `eip712sign --trezor --data`.
@@ -82,19 +109,26 @@ const toHexUint = (v: string) => `0x${BigInt(v).toString(16)}`;
  */
 export function toEip712Json(typedData: SafeTxTypedData) {
   const { domain, message } = typedData;
+  if (message.operation !== 0 && message.operation !== 1) {
+    throw new Error(`SafeTx operation must be 0 or 1, got ${message.operation}`);
+  }
   return {
     types: { EIP712Domain: domainType(typedData), SafeTx: SAFE_TX_TYPE },
     primaryType: 'SafeTx',
     domain: {
       ...(domain.chainId === undefined ? {} : { chainId: toHexUint(domain.chainId) }),
-      verifyingContract: domain.verifyingContract,
+      verifyingContract: requireAddress(domain.verifyingContract, 'domain.verifyingContract'),
     },
     message: {
-      ...message,
+      to: requireAddress(message.to, 'message.to'),
       value: toHexUint(message.value),
+      data: requireHexBytes(message.data, 'message.data'),
+      operation: message.operation === 1 ? 1 : 0,
       safeTxGas: toHexUint(message.safeTxGas),
       baseGas: toHexUint(message.baseGas),
       gasPrice: toHexUint(message.gasPrice),
+      gasToken: requireAddress(message.gasToken, 'message.gasToken'),
+      refundReceiver: requireAddress(message.refundReceiver, 'message.refundReceiver'),
       nonce: toHexUint(message.nonce),
     },
   };
