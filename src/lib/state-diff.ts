@@ -13,8 +13,12 @@ import {
 import { BalanceChange, StateChange, StateOverride, TaskConfig } from './types/index';
 import contractsCfg from './config/contracts.json';
 import { createAbortError } from './abort';
-import { assertRealPathWithinDir } from './path-validation';
-import { formatForgeCommand, validateForgeCommandParts } from './forge-command';
+import { assertRealPathWithinDir, assertWithinDir } from './path-validation';
+import {
+  extractScriptFilePath,
+  formatForgeCommand,
+  validateForgeCommandParts,
+} from './forge-command';
 import { buildSafeTxTypedData, type SafeTxTypedData } from './safe-typed-data';
 import { runCommand as runSubprocess, tailOutput, type RunCommandResult } from './subprocess';
 
@@ -153,7 +157,13 @@ export class StateDiffClient {
   }> {
     // Validate workdir (including resolved symlinks) to prevent path traversal attacks
     const realWorkdir = await assertRealPathWithinDir(workdir, this.allowedDir);
-    const { command, args, env: envAssignments } = validateForgeCommandParts(forgeCmdParts);
+    const {
+      command,
+      args,
+      env: envAssignments,
+      scriptTarget,
+    } = validateForgeCommandParts(forgeCmdParts);
+    await this.assertScriptTargetWithinAllowedDir(scriptTarget, realWorkdir);
     const stateDiffPath = this.stateDiffFilePath(realWorkdir);
 
     if (options?.signal?.aborted) {
@@ -294,6 +304,27 @@ export class StateDiffClient {
         );
       }
       throw err;
+    }
+  }
+
+  private async assertScriptTargetWithinAllowedDir(
+    scriptTarget: string,
+    realWorkdir: string
+  ): Promise<void> {
+    const scriptFile = extractScriptFilePath(scriptTarget);
+    if (!scriptFile) {
+      return;
+    }
+    const realAllowedDir = await fs.realpath(this.allowedDir);
+    const resolvedScript = path.resolve(realWorkdir, scriptFile);
+    assertWithinDir(resolvedScript, realAllowedDir);
+    try {
+      const realScript = await fs.realpath(resolvedScript);
+      assertWithinDir(realScript, realAllowedDir);
+    } catch (err: unknown) {
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        throw err;
+      }
     }
   }
 

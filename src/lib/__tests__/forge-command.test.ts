@@ -1,5 +1,7 @@
 import { describe, expect, it } from '@jest/globals';
 import {
+  ensureForgeVerbosity,
+  extractScriptFilePath,
   formatForgeCommand,
   InvalidForgeCommandError,
   parseForgeCommand,
@@ -39,6 +41,7 @@ describe('parseForgeCommand, validateForgeCommandParts, and formatForgeCommand',
         '--sender',
         '0x1234',
       ],
+      scriptTarget: 'script/Upgrade.s.sol:Upgrade',
     });
   });
 
@@ -116,6 +119,68 @@ describe('parseForgeCommand, validateForgeCommandParts, and formatForgeCommand',
     expect(parseForgeCommand(formatted)).toEqual(first);
   });
 
+  it('supports Foundry --optimize optional boolean syntax and rejects invalid values', () => {
+    expect(parseForgeCommand('forge script --optimize true Test').scriptTarget).toBe('Test');
+    expect(parseForgeCommand('forge script --optimize false Test').scriptTarget).toBe('Test');
+    expect(parseForgeCommand('forge script --optimize --json Test').scriptTarget).toBe('Test');
+    expect(parseForgeCommand('forge script --optimize -- Test').scriptTarget).toBe('Test');
+    expect(parseForgeCommand('forge script Test --optimize').scriptTarget).toBe('Test');
+    expect(parseForgeCommand('forge script --optimize=false Test').scriptTarget).toBe('Test');
+
+    expect(() => parseForgeCommand('forge script --optimize Test')).toThrow(
+      InvalidForgeCommandError
+    );
+    expect(() => parseForgeCommand('forge script --optimize true')).toThrow(
+      InvalidForgeCommandError
+    );
+  });
+
+  it('extracts file paths from script targets and accepts relative standby targets', () => {
+    const standby = parseForgeCommand(
+      'mise exec -- forge script --rpc-url https://eth.example ../../standby/evm/tasks/update/script/Update.s.sol:Update'
+    );
+    expect(standby.scriptTarget).toBe('../../standby/evm/tasks/update/script/Update.s.sol:Update');
+    expect(extractScriptFilePath(standby.scriptTarget)).toBe(
+      '../../standby/evm/tasks/update/script/Update.s.sol'
+    );
+    expect(extractScriptFilePath('Update')).toBeNull();
+    expect(extractScriptFilePath('Update.s.sol:Update')).toBe('Update.s.sol');
+  });
+
+  it('ensures verbosity before -- without mutating parsed parts', () => {
+    const plain = parseForgeCommand('forge script Test -- --literal-arg');
+    const withV = ensureForgeVerbosity(plain, 4);
+    expect(withV).toEqual({
+      parts: ['forge', 'script', 'Test', '-vvvv', '--', '--literal-arg'],
+      added: true,
+    });
+    expect(plain.parts).toEqual(['forge', 'script', 'Test', '--', '--literal-arg']);
+
+    const viaMise = parseForgeCommand('FOO=1 mise exec -- forge script Test -- -100');
+    expect(ensureForgeVerbosity(viaMise, 4)).toEqual({
+      parts: ['FOO=1', 'mise', 'exec', '--', 'forge', 'script', 'Test', '-vvvv', '--', '-100'],
+      added: true,
+    });
+
+    const alreadyVerbose = parseForgeCommand('forge script -vvvv Test');
+    expect(ensureForgeVerbosity(alreadyVerbose, 4)).toEqual({
+      parts: ['forge', 'script', '-vvvv', 'Test'],
+      added: false,
+    });
+
+    const cumulativeVerbose = parseForgeCommand('forge script -vv -vv Test');
+    expect(ensureForgeVerbosity(cumulativeVerbose, 4)).toEqual({
+      parts: ['forge', 'script', '-vv', '-vv', 'Test'],
+      added: false,
+    });
+
+    const verboseAfterDoubleDash = parseForgeCommand('forge script Test -- -vvvv');
+    expect(ensureForgeVerbosity(verboseAfterDoubleDash, 4)).toEqual({
+      parts: ['forge', 'script', 'Test', '-vvvv', '--', '-vvvv'],
+      added: true,
+    });
+  });
+
   it.each([
     ['empty string', ''],
     ['whitespace only', '   '],
@@ -166,6 +231,18 @@ describe('parseForgeCommand, validateForgeCommandParts, and formatForgeCommand',
     ['invalid FOUNDRY_OPTIMIZER value', 'FOUNDRY_OPTIMIZER=yes forge script Test'],
     ['invalid FOUNDRY_OPTIMIZER_RUNS value', 'FOUNDRY_OPTIMIZER_RUNS=abc forge script Test'],
     ['invalid FOUNDRY_BYTECODE_HASH value', 'FOUNDRY_BYTECODE_HASH=evil forge script Test'],
+    ['empty script target', "forge script ''"],
+    ['absolute POSIX script target', 'forge script /tmp/Evil.s.sol'],
+    ['absolute POSIX script target after --', 'forge script -- /tmp/Evil.s.sol:Evil'],
+    ['Windows absolute script target (backslash)', "forge script 'C:\\Evil.s.sol'"],
+    ['Windows absolute script target (forward slash)', 'forge script C:/Evil.s.sol'],
+    ['malformed script target missing path', 'forge script :Contract'],
+    ['malformed script target missing contract', 'forge script Script.s.sol:'],
+    ['malformed script target extra colon', 'forge script Script.s.sol:A:B'],
+    ['local IPC path in --rpc-url', 'forge script Test --rpc-url /var/run/geth.ipc'],
+    ['file URL in --rpc-url=', 'forge script Test --rpc-url=file:///etc/passwd'],
+    ['bare alias in --fork-url', 'forge script Test --fork-url mainnet'],
+    ['invalid scheme in -f', 'forge script Test -f ftp://eth.example'],
   ])('rejects invalid command (%s)', (_label, cmd) => {
     expect(() => parseForgeCommand(cmd)).toThrow(InvalidForgeCommandError);
   });
@@ -295,6 +372,26 @@ describe('parseForgeCommand, validateForgeCommandParts, and formatForgeCommand',
     'PYTHONSTARTUP',
     'PERL5OPT',
     'RUBYOPT',
+    'OPENSSL_ENGINES',
+    'OPENSSL_MODULES',
+    'GOOGLE_APPLICATION_CREDENTIALS',
+    'GCONV_PATH',
+    'GLIBC_TUNABLES',
+    'MALLOC_TRACE',
+    'HOSTALIASES',
+    'TMP',
+    'TEMP',
+    'TEMPDIR',
+    'FTP_PROXY',
+    'SOCKS_PROXY',
+    'SOLC',
+    'FORGE_PROFILE',
+    'SSH_ASKPASS',
+    'CURL_HOME',
+    'NETRC',
+    'REQUESTS_CA_BUNDLE',
+    'SUDO_ASKPASS',
+    'JAVA_TOOL_OPTIONS',
   ])('rejects denied env var %s', envVar => {
     const cmd = `${envVar}=bad forge script Test`;
     expect(() => parseForgeCommand(cmd)).toThrow(

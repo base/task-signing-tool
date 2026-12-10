@@ -621,11 +621,11 @@ describe('StateDiffClient.simulate locking, containment, and cleanup', () => {
       '#!/bin/sh\nprintf "{}" > stateDiff.json\n: > "$3.tmp"\nmv "$3.tmp" "$3"\nsleep 60\n',
       { mode: 0o755 }
     );
-    process.env.PATH = `${binDir}${path.delimiter}${originalPath}`;
     const controller = new AbortController();
     const client = new StateDiffClient(0, tmpRoot);
 
     try {
+      process.env.PATH = `${binDir}${path.delimiter}${originalPath}`;
       const runPromise = client.simulate(
         'http://127.0.0.1:8545',
         ['forge', 'script', 'Test', readyFile],
@@ -899,6 +899,53 @@ describe('StateDiffClient.simulate locking, containment, and cleanup', () => {
       server.closeAllConnections();
       await new Promise<void>(resolve => server.close(() => resolve()));
       await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects script targets that escape allowedDir lexically or via symlink, while allowing standby paths within allowedDir', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'state-diff-script-contain-'));
+    const outsideDir = await fs.mkdtemp(path.join(os.tmpdir(), 'state-diff-script-outside-'));
+    const evmDir = path.join(tmpRoot, 'active', 'evm');
+    const standbyScriptDir = path.join(tmpRoot, 'standby', 'evm', 'tasks', 'demo', 'script');
+    await fs.mkdir(evmDir, { recursive: true });
+    await fs.mkdir(standbyScriptDir, { recursive: true });
+    await fs.writeFile(path.join(standbyScriptDir, 'Demo.s.sol'), '// ok\n');
+
+    const outsideScript = path.join(outsideDir, 'Evil.s.sol');
+    await fs.writeFile(outsideScript, '// evil\n');
+    const symlinkScript = path.join(evmDir, 'EvilLink.s.sol');
+    await fs.symlink(outsideScript, symlinkScript);
+
+    const client = new StateDiffClient(0, tmpRoot);
+    const spy = spyRunCommand(client).mockResolvedValue(mockResult({ stderr: 'reached-spawn' }));
+
+    try {
+      await expect(
+        client.simulate(
+          'http://127.0.0.1:8545',
+          ['forge', 'script', '../../../outside/Evil.s.sol:Evil'],
+          evmDir
+        )
+      ).rejects.toThrow(/Path traversal detected/);
+
+      await expect(
+        client.simulate('http://127.0.0.1:8545', ['forge', 'script', 'EvilLink.s.sol:Evil'], evmDir)
+      ).rejects.toThrow(/Path traversal detected/);
+
+      expect(spy).not.toHaveBeenCalled();
+
+      await expect(
+        client.simulate(
+          'http://127.0.0.1:8545',
+          ['forge', 'script', '../../standby/evm/tasks/demo/script/Demo.s.sol:Demo'],
+          evmDir
+        )
+      ).rejects.toThrow(/reached-spawn/);
+      expect(spy).toHaveBeenCalledTimes(1);
+    } finally {
+      spy.mockRestore();
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+      await fs.rm(outsideDir, { recursive: true, force: true });
     }
   });
 });

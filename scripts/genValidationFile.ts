@@ -1,5 +1,5 @@
 import { StateDiffClient } from '@/lib/state-diff';
-import { parseForgeCommand } from '@/lib/forge-command';
+import { ensureForgeVerbosity, parseForgeCommand } from '@/lib/forge-command';
 import { runWithShutdownSignals } from '@/lib/shutdown-signals';
 import { L2GasEstimator } from '@/lib/l2-gas-estimator';
 import { writeFileSync, mkdirSync } from 'fs';
@@ -105,23 +105,25 @@ async function main() {
     return;
   }
 
-  const { parts: forgeCmdParts } = parseForgeCommand(forgeCmdFlag);
+  const parsedForgeCmd = parseForgeCommand(forgeCmdFlag);
+  let forgeCmdParts = parsedForgeCmd.parts;
 
   // If L2 gas estimation is enabled, ensure -vvvv flag is present for event output
   if (estimateL2Gas) {
-    const scriptArgsStart = forgeCmdParts.indexOf('script') + 1;
-    const doubleDashIdx = forgeCmdParts.indexOf('--', scriptArgsStart);
-    const flagsEnd = doubleDashIdx === -1 ? forgeCmdParts.length : doubleDashIdx;
-    const hasVerboseFlag = forgeCmdParts
-      .slice(scriptArgsStart, flagsEnd)
-      .some(part => part === '-vvvv' || part === '-vvvvv');
-    if (!hasVerboseFlag) {
+    const withVerbosity = ensureForgeVerbosity(parsedForgeCmd, 4);
+    if (withVerbosity.added) {
       console.log('📝 Adding -vvvv flag to forge command for event output');
-      forgeCmdParts.splice(flagsEnd, 0, '-vvvv');
     }
+    forgeCmdParts = withVerbosity.parts;
   }
 
-  const sdc = new StateDiffClient(ledgerId, workdir);
+  // Standby tasks live under `<repo>/standby/evm/...` and are run with `--workdir <repo>/active/evm`.
+  const allowedDir =
+    path.basename(workdir) === 'evm' && path.basename(path.dirname(workdir)) === 'active'
+      ? path.resolve(workdir, '../..')
+      : workdir;
+
+  const sdc = new StateDiffClient(ledgerId, allowedDir);
   const sim = await runWithShutdownSignals(signal =>
     sdc.simulate(rpcUrl, forgeCmdParts, workdir, { signal })
   );

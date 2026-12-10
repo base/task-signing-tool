@@ -3,10 +3,18 @@
  * Validation profiles or passed via `--forge-cmd`.
  *
  * Threat model: `StateDiffClient` spawns processes without a shell (`shell: false`),
- * and Task Origin signatures remain the primary integrity boundary (note `make deps`
- * also runs in the task directory). This module provides fail-closed defense-in-depth
- * so `cmd` can only invoke `forge script` (directly or via `mise exec -- forge script`)
- * with simulation-safe flags and environment variables.
+ * and Task Origin signatures remain the primary integrity boundary (note `make deps`,
+ * `mise.toml`, and `foundry.toml` profiles also live in the task repository).
+ *
+ * Defense-in-depth layers:
+ * - Binary & CLI flags: fail-closed allowlist (`forge script` or `mise exec -- forge script`
+ *   with simulation-safe flags only; `--rpc-url`/`--fork-url`/`-f` restricted to http(s)/ws(s)).
+ * - Script target `<PATH>`: rejects empty, malformed, and absolute paths (relative containment
+ *   within `allowedDir`, including symlinks, is enforced in `StateDiffClient.simulate`).
+ * - Environment variables: because task Solidity scripts read arbitrary task-specific `vm.env*`
+ *   variables, non-`FOUNDRY_*` vars use an uppercase denylist for dangerous system, runtime,
+ *   loader, toolchain, KMS, and verifier variables, while `FOUNDRY_*` is inverted to an explicit
+ *   allowlist of constrained build/profile variables.
  */
 
 export class InvalidForgeCommandError extends Error {
@@ -21,6 +29,7 @@ export type ParsedForgeCommand = {
   args: string[];
   env: Record<string, string>;
   parts: string[];
+  scriptTarget: string;
 };
 
 const ENV_VAR_NAME_REGEX = /^[A-Z][A-Z0-9_]*$/;
@@ -51,23 +60,36 @@ const DENIED_ENV_VARS = new Set([
   'ZDOTDIR',
   'IFS',
   'TMPDIR',
+  'TMP',
+  'TEMP',
+  'TEMPDIR',
   'HTTP_PROXY',
   'HTTPS_PROXY',
   'ALL_PROXY',
   'NO_PROXY',
-  'SSL_CERT_FILE',
-  'SSL_CERT_DIR',
-  'SSLKEYLOGFILE',
-  'CURL_CA_BUNDLE',
-  'OPENSSL_CONF',
+  'FTP_PROXY',
+  'SOCKS_PROXY',
   'GOPATH',
   'GOBIN',
+  'SOLC',
   'ETHERSCAN_API_KEY',
+  'GCONV_PATH',
+  'HOSTALIASES',
+  'MALLOC_TRACE',
+  'NETRC',
+  'REQUESTS_CA_BUNDLE',
+  'SUDO_ASKPASS',
+  'JAVA_TOOL_OPTIONS',
 ]);
 
 const DENIED_ENV_VAR_PREFIXES = [
   'LD_',
   'DYLD_',
+  'GLIBC_',
+  'OPENSSL_',
+  'SSL',
+  'CURL_',
+  'SSH_',
   'MISE_',
   'RTX_',
   'ASDF_',
@@ -78,17 +100,22 @@ const DENIED_ENV_VAR_PREFIXES = [
   'RUST',
   'DAPP_',
   'FOUNDRY_',
+  'FORGE_',
   'ETH_',
   'SOLC_',
   'SVM_',
   'AWS_',
   'GCP_',
+  'GOOGLE_',
   'TURNKEY_',
   'VERIFIER_',
   'PYTHON',
   'PERL',
   'RUBY',
 ] as const;
+
+const RPC_URL_FLAGS = new Set(['--rpc-url', '--fork-url', '-f']);
+const ALLOWED_RPC_PROTOCOLS = new Set(['http:', 'https:', 'ws:', 'wss:']);
 
 /**
  * Fail-closed allowlist of simulation-safe `forge script` boolean flags.
@@ -314,8 +341,66 @@ function tokenizeForgeCommand(cmd: string): string[] {
   return tokens;
 }
 
-function validateForgeScriptArgs(forgeScriptArgs: readonly string[]): void {
-  let positionalCount = 0;
+function validateFlagValue(flagName: string, value: string): void {
+  if (!RPC_URL_FLAGS.has(flagName)) {
+    return;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(value);
+  } catch {
+    throw new InvalidForgeCommandError(
+      `Invalid value "${value}" for flag "${flagName}": expected an http(s) or ws(s) URL.`
+    );
+  }
+  if (!ALLOWED_RPC_PROTOCOLS.has(parsed.protocol)) {
+    throw new InvalidForgeCommandError(
+      `Invalid URL scheme "${parsed.protocol}" for flag "${flagName}": only http(s) and ws(s) are allowed.`
+    );
+  }
+}
+
+function validateScriptTarget(target: string): void {
+  if (target.length === 0) {
+    throw new InvalidForgeCommandError('Invalid forge command: script target cannot be empty.');
+  }
+  if (target.startsWith('/') || target.startsWith('\\') || /^[A-Za-z]:[\\/]/.test(target)) {
+    throw new InvalidForgeCommandError(
+      `Invalid script target "${target}": absolute paths are not allowed.`
+    );
+  }
+  const colonIdx = target.indexOf(':');
+  if (colonIdx !== -1) {
+    const filePart = target.slice(0, colonIdx);
+    const contractPart = target.slice(colonIdx + 1);
+    if (!filePart || !contractPart || contractPart.includes(':')) {
+      throw new InvalidForgeCommandError(
+        `Invalid script target "${target}": expected "<path>:<ContractName>".`
+      );
+    }
+  }
+}
+
+/**
+ * Extracts the file path portion of a validated `forge script` target (stripping any
+ * `:ContractName` suffix), or returns `null` when the target is a bare contract name.
+ */
+export function extractScriptFilePath(scriptTarget: string): string | null {
+  const colonIdx = scriptTarget.indexOf(':');
+  const filePart = colonIdx === -1 ? scriptTarget : scriptTarget.slice(0, colonIdx);
+  if (
+    filePart.includes('/') ||
+    filePart.includes('\\') ||
+    filePart.endsWith('.sol') ||
+    filePart.startsWith('.')
+  ) {
+    return filePart;
+  }
+  return null;
+}
+
+function validateForgeScriptArgs(forgeScriptArgs: readonly string[]): string {
+  let scriptTarget: string | null = null;
   let afterDoubleDash = false;
 
   for (let i = 0; i < forgeScriptArgs.length; i += 1) {
@@ -348,10 +433,26 @@ function validateForgeScriptArgs(forgeScriptArgs: readonly string[]): void {
             `Flag "${flagName}" is not allowed in forge commands.`
           );
         }
+        validateFlagValue(flagName, flagValue);
         continue;
       }
 
-      if (ALLOWED_BOOLEAN_FLAGS.has(arg) || arg === '--optimize') {
+      if (arg === '--optimize') {
+        // Foundry's clap parser defines `--optimize [<OPTIMIZE>]` with optional `true|false`,
+        // consuming the next non-flag token if present.
+        const next = forgeScriptArgs[i + 1];
+        if (next !== undefined && !next.startsWith('-')) {
+          if (next !== 'true' && next !== 'false') {
+            throw new InvalidForgeCommandError(
+              `Invalid value "${next}" for flag "--optimize" (expected "true" or "false").`
+            );
+          }
+          i += 1;
+        }
+        continue;
+      }
+
+      if (ALLOWED_BOOLEAN_FLAGS.has(arg)) {
         continue;
       }
 
@@ -359,11 +460,13 @@ function validateForgeScriptArgs(forgeScriptArgs: readonly string[]): void {
         if (i + 1 >= forgeScriptArgs.length) {
           throw new InvalidForgeCommandError(`Flag "${arg}" is missing its value.`);
         }
-        if (forgeScriptArgs[i + 1].startsWith('-')) {
+        const flagValue = forgeScriptArgs[i + 1];
+        if (flagValue.startsWith('-')) {
           throw new InvalidForgeCommandError(
-            `Flag "${arg}" expects a value, got flag-like token "${forgeScriptArgs[i + 1]}".`
+            `Flag "${arg}" expects a value, got flag-like token "${flagValue}".`
           );
         }
+        validateFlagValue(arg, flagValue);
         i += 1;
         continue;
       }
@@ -371,14 +474,19 @@ function validateForgeScriptArgs(forgeScriptArgs: readonly string[]): void {
       throw new InvalidForgeCommandError(`Flag "${arg}" is not allowed in forge commands.`);
     }
 
-    positionalCount += 1;
+    if (scriptTarget === null) {
+      validateScriptTarget(arg);
+      scriptTarget = arg;
+    }
   }
 
-  if (positionalCount === 0) {
+  if (scriptTarget === null) {
     throw new InvalidForgeCommandError(
       'Invalid forge command: missing script target after "forge script".'
     );
   }
+
+  return scriptTarget;
 }
 
 export function validateForgeCommandParts(commandParts: readonly string[]): ParsedForgeCommand {
@@ -439,13 +547,42 @@ export function validateForgeCommandParts(commandParts: readonly string[]): Pars
     );
   }
 
-  validateForgeScriptArgs(forgeScriptArgs);
+  const scriptTarget = validateForgeScriptArgs(forgeScriptArgs);
 
-  return { command, args, env: envAssignments, parts: [...commandParts] };
+  return { command, args, env: envAssignments, parts: [...commandParts], scriptTarget };
 }
 
 export function parseForgeCommand(cmd: string): ParsedForgeCommand {
   return validateForgeCommandParts(tokenizeForgeCommand(cmd));
+}
+
+/**
+ * Ensures the parsed `forge script` command has at least `minLevel` verbosity before any `--`
+ * positional separator, returning a new `parts` array without mutating `parsed`.
+ */
+export function ensureForgeVerbosity(
+  parsed: ParsedForgeCommand,
+  minLevel: 1 | 2 | 3 | 4 | 5 = 4
+): { parts: string[]; added: boolean } {
+  const prefixCount = parsed.parts.length - parsed.args.length;
+  const scriptArgsStart = prefixCount + (parsed.command === 'mise' ? 4 : 1);
+  const doubleDashIdx = parsed.parts.indexOf('--', scriptArgsStart);
+  const flagsEnd = doubleDashIdx === -1 ? parsed.parts.length : doubleDashIdx;
+
+  let verbosity = 0;
+  for (let i = scriptArgsStart; i < flagsEnd; i += 1) {
+    if (VERBOSITY_FLAG_REGEX.test(parsed.parts[i])) {
+      verbosity += parsed.parts[i].length - 1;
+    }
+  }
+
+  if (verbosity >= minLevel) {
+    return { parts: [...parsed.parts], added: false };
+  }
+
+  const nextParts = [...parsed.parts];
+  nextParts.splice(flagsEnd, 0, `-${'v'.repeat(minLevel)}`);
+  return { parts: nextParts, added: true };
 }
 
 function quoteIfNeeded(value: string, quoteEmpty: boolean, quoteLeadingHash: boolean): string {
