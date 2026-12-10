@@ -77,8 +77,8 @@ describe('signDomainAndMessageHash', () => {
     ],
   ])(
     'rejects invalid hash input (%s) without running eip712sign',
-    async (_label, d, m, pattern) => {
-      const res = await signDomainAndMessageHash({ domainHash: d, messageHash: m });
+    async (_label, domainHash, messageHash, pattern) => {
+      const res = await signDomainAndMessageHash({ domainHash, messageHash });
 
       expect(res.success).toBe(false);
       expect(res.error).toMatch(pattern);
