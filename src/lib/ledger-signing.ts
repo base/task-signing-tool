@@ -1,5 +1,5 @@
 import type { Hex } from 'viem';
-import { signWithEip712sign } from './eip712sign-runner';
+import { buildHdPath, signWithEip712sign } from './eip712sign-runner';
 import type { SigningResult } from './types/signing';
 
 export interface LedgerSigningOptions {
@@ -31,7 +31,18 @@ export async function signDomainAndMessageHash(
     };
   }
 
-  const hdPath = `m/44'/60'/${ledgerAccount}'/0/0`;
+  let hdPath: string;
+  try {
+    hdPath = buildHdPath(ledgerAccount);
+  } catch (error) {
+    return {
+      success: false,
+      error:
+        error instanceof Error
+          ? `LedgerSigningLib::signDomainAndMessageHash: ${error.message}`
+          : 'LedgerSigningLib::signDomainAndMessageHash: Invalid account index',
+    };
+  }
   const dataToSign = `0x1901${domainHash.slice(2)}${messageHash.slice(2)}` as Hex;
 
   return signWithEip712sign({

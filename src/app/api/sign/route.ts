@@ -52,7 +52,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    if (!Number.isInteger(ledgerAccount) || ledgerAccount < 0) {
+    if (!Number.isSafeInteger(ledgerAccount) || ledgerAccount < 0) {
       return NextResponse.json(
         { error: 'Invalid ledgerAccount: must be a non-negative integer' },
         { status: 400 }
@@ -72,7 +72,12 @@ export async function POST(req: NextRequest) {
       }
 
       // The device signs the typed data, so it must hash to exactly what was validated.
-      if (!safeTxTypedDataMatches(parsed.data, { domainHash, messageHash })) {
+      if (
+        !safeTxTypedDataMatches(parsed.data, {
+          domainHash: domainResult.data,
+          messageHash: messageResult.data,
+        })
+      ) {
         return NextResponse.json(
           { error: 'typedData does not hash to the provided domainHash/messageHash' },
           { status: 400 }
@@ -85,20 +90,23 @@ export async function POST(req: NextRequest) {
         signal: req.signal,
       });
       if (!result.success) {
-        return NextResponse.json({ error: result.error }, { status: 500 });
+        return NextResponse.json(
+          { error: result.error },
+          { status: req.signal.aborted ? 499 : 500 }
+        );
       }
       return NextResponse.json(result, { status: 200 });
     }
 
     const result = await signDomainAndMessageHash({
-      domainHash,
-      messageHash,
+      domainHash: domainResult.data,
+      messageHash: messageResult.data,
       ledgerAccount,
       signal: req.signal,
     });
 
     if (!result.success) {
-      return NextResponse.json({ error: result.error }, { status: 500 });
+      return NextResponse.json({ error: result.error }, { status: req.signal.aborted ? 499 : 500 });
     }
 
     return NextResponse.json(result, { status: 200 });

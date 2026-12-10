@@ -31,6 +31,7 @@ jest.unstable_mockModule('os', () => ({
 
 const {
   SIGN_TIMEOUT_MS,
+  buildHdPath,
   getEip712SignPath,
   parseEip712signOutput,
   runEip712sign,
@@ -72,6 +73,20 @@ function eip712signOutput(o: { data: string; signer: string; signature: string }
 async function signExpected(data: Hex = EXPECTED_DATA): Promise<Hex> {
   return serializeSignature(await sign({ hash: keccak256(data), privateKey: PRIVATE_KEY }));
 }
+
+describe('buildHdPath', () => {
+  it('builds the Ethereum derivation path for non-negative safe integers', () => {
+    expect(buildHdPath(0)).toBe("m/44'/60'/0'/0/0");
+    expect(buildHdPath(3)).toBe("m/44'/60'/3'/0/0");
+  });
+
+  it.each([-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, 1e21])(
+    'rejects invalid account index (%p)',
+    badIndex => {
+      expect(() => buildHdPath(badIndex)).toThrow(/non-negative integer/);
+    }
+  );
+});
 
 describe('getEip712SignPath', () => {
   const originalGopath = process.env.GOPATH;
@@ -213,6 +228,25 @@ describe('runEip712sign', () => {
       success: false,
       stdout: '',
       stderr: 'eip712sign terminated by signal SIGTERM',
+      timedOut: false,
+      aborted: false,
+      notFound: false,
+    });
+  });
+
+  it('falls back to exit code when stderr is whitespace-only', async () => {
+    mockRunCommand.mockResolvedValueOnce({
+      stdout: '',
+      stderr: '   \n\t  ',
+      stdoutTruncated: false,
+      stderrTruncated: false,
+      code: 1,
+      signal: null,
+    });
+    expect(await runEip712sign(['--ledger'])).toEqual({
+      success: false,
+      stdout: '',
+      stderr: 'eip712sign exited with code 1',
       timedOut: false,
       aborted: false,
       notFound: false,
@@ -426,5 +460,26 @@ describe('signWithEip712sign', () => {
       error: 'mapped: user denied',
     });
     expect(mapError).toHaveBeenCalledWith('user denied');
+  });
+
+  it('bounds oversized unmatched stderr errors with tailOutput', async () => {
+    const hugeStderr = 'x'.repeat(5000);
+    mockRunCommand.mockResolvedValueOnce({
+      stdout: '',
+      stderr: hugeStderr,
+      stdoutTruncated: false,
+      stderrTruncated: false,
+      code: 1,
+      signal: null,
+    });
+
+    const res = await signWithEip712sign({
+      args: ['--ledger'],
+      expectedData: EXPECTED_DATA,
+      deviceName: 'Ledger',
+      mapError: s => s,
+    });
+
+    expect(res).toEqual({ success: false, error: tailOutput(hugeStderr) });
   });
 });

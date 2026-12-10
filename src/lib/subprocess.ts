@@ -179,6 +179,7 @@ export function runCommand({
       env,
       stdio: ['ignore', 'pipe', 'pipe'],
       detached: process.platform !== 'win32',
+      shell: false,
     });
 
     const stdout = new BoundedBuffer(maxStdoutChars);

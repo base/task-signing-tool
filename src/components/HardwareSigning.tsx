@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { ArrowRight, Lightbulb, XCircle } from 'lucide-react';
 import type { SafeTxTypedData } from '@/lib/safe-typed-data';
 import {
@@ -46,19 +46,23 @@ const DEVICE_CHECKLISTS: Record<HardwareWallet, string[]> = {
   ],
 };
 
-async function submitSignatureRequest(payload: {
-  device: HardwareWallet;
-  domainHash: string;
-  messageHash: string;
-  ledgerAccount: number;
-  typedData?: SafeTxTypedData;
-}): Promise<SigningResult> {
+async function submitSignatureRequest(
+  payload: {
+    device: HardwareWallet;
+    domainHash: string;
+    messageHash: string;
+    ledgerAccount: number;
+    typedData?: SafeTxTypedData;
+  },
+  signal: AbortSignal
+): Promise<SigningResult> {
   const response = await fetch('/api/sign', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
     },
     body: JSON.stringify(payload),
+    signal,
   });
 
   return response.json();
@@ -86,6 +90,14 @@ export function HardwareSigning({
   const [device, setDevice] = useState<HardwareWallet>('ledger');
   const [loading, setLoading] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+    };
+  }, []);
 
   const deviceLabel = DEVICE_LABELS[device];
   const trezorAvailable = Boolean(safeTxTypedData);
@@ -96,17 +108,25 @@ export function HardwareSigning({
   };
 
   const handleSign = async () => {
+    abortControllerRef.current?.abort();
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
     setLoading(true);
     setErrorMessage(null);
 
     try {
-      const result = await submitSignatureRequest({
-        device,
-        domainHash,
-        messageHash,
-        ledgerAccount,
-        typedData: device === 'trezor' ? safeTxTypedData : undefined,
-      });
+      const result = await submitSignatureRequest(
+        {
+          device,
+          domainHash,
+          messageHash,
+          ledgerAccount,
+          typedData: device === 'trezor' ? safeTxTypedData : undefined,
+        },
+        controller.signal
+      );
+
+      if (controller.signal.aborted) return;
 
       if (result.success) {
         onSigningComplete(result);
@@ -114,13 +134,17 @@ export function HardwareSigning({
         setErrorMessage(result.error ?? 'Failed to sign transaction');
       }
     } catch (err) {
+      if (controller.signal.aborted) return;
       setErrorMessage(
         err instanceof Error
           ? `Failed to sign transaction: ${err.message}`
           : 'Failed to sign transaction'
       );
     } finally {
-      setLoading(false);
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+        setLoading(false);
+      }
     }
   };
 

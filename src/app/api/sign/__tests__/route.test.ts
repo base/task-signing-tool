@@ -234,6 +234,28 @@ describe('POST /api/sign', () => {
       const body = await res.json();
       expect(body.error).toBe('Signing failed');
     });
+
+    it('returns 499 when the request is aborted during signing', async () => {
+      const controller = new AbortController();
+      mockSignDomainAndMessageHash.mockImplementation(async ({ signal }) => {
+        controller.abort();
+        expect(signal?.aborted).toBe(true);
+        return { success: false, error: 'Ledger signing was cancelled' };
+      });
+      const res = await POST(
+        new NextRequest('http://localhost/api/sign', {
+          method: 'POST',
+          body: JSON.stringify({
+            domainHash: VALID_DOMAIN_HASH,
+            messageHash: VALID_MESSAGE_HASH,
+          }),
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+        })
+      );
+      expect(res.status).toBe(499);
+      expect((await res.json()).error).toBe('Ledger signing was cancelled');
+    });
   });
 
   describe('device: trezor', () => {

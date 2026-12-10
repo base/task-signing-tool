@@ -9,6 +9,20 @@ import { EIP712SIGN_NOT_FOUND_ERROR, type SigningResult } from './types/signing'
 // Generous: the signer reviews hashes or SafeTx fields on the device before confirming.
 export const SIGN_TIMEOUT_MS = 5 * 60 * 1000;
 
+const NON_NEGATIVE_INT_PATTERN = /^\d+$/;
+
+export function buildHdPath(accountIndex: number): string {
+  const normalized = String(accountIndex);
+  if (
+    !Number.isSafeInteger(accountIndex) ||
+    accountIndex < 0 ||
+    !NON_NEGATIVE_INT_PATTERN.test(normalized)
+  ) {
+    throw new Error('Invalid account index: must be a non-negative integer');
+  }
+  return `m/44'/60'/${normalized}'/0/0`;
+}
+
 export type RunResult =
   | { success: true; stdout: string }
   | {
@@ -89,7 +103,7 @@ export async function runEip712sign(
     return {
       success: false,
       stdout: result.stdout,
-      stderr: result.stderr || fallbackError,
+      stderr: result.stderr.trim() || fallbackError,
       timedOut: false,
       aborted: false,
       notFound: false,
@@ -176,7 +190,7 @@ export async function signWithEip712sign(
           error: `Timed out waiting for confirmation on the ${deviceName} device`,
         };
       }
-      return { success: false, error: mapError(result.stderr) };
+      return { success: false, error: tailOutput(mapError(result.stderr)) };
     }
 
     const parsed = parseEip712signOutput(result.stdout);

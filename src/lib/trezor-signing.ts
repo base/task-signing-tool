@@ -1,5 +1,5 @@
 import type { Hex } from 'viem';
-import { signWithEip712sign } from './eip712sign-runner';
+import { buildHdPath, signWithEip712sign } from './eip712sign-runner';
 import { hashSafeTxTypedData, toEip712Json, type SafeTxTypedData } from './safe-typed-data';
 import { MIN_EIP712SIGN_VERSION, type SigningResult } from './types/signing';
 
@@ -17,11 +17,11 @@ export interface TrezorSigningOptions {
  */
 export async function signSafeTxWithTrezor(options: TrezorSigningOptions): Promise<SigningResult> {
   const { typedData, accountIndex = 0, signal } = options;
-  const hdPath = `m/44'/60'/${accountIndex}'/0/0`;
-
+  let hdPath: string;
   let dataToSign: Hex;
   let serializedTypedData: string;
   try {
+    hdPath = buildHdPath(accountIndex);
     const { domainHash, messageHash } = hashSafeTxTypedData(typedData);
     dataToSign = `0x1901${domainHash.slice(2)}${messageHash.slice(2)}` as Hex;
     serializedTypedData = JSON.stringify(toEip712Json(typedData));

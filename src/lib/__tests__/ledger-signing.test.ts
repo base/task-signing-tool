@@ -1,11 +1,12 @@
 import { jest, describe, it, expect, beforeEach } from '@jest/globals';
-import type { SignWithEip712signOptions } from '../eip712sign-runner';
+import { buildHdPath, type SignWithEip712signOptions } from '../eip712sign-runner';
 import type { SigningResult } from '../types/signing';
 
 const mockSignWithEip712sign =
   jest.fn<(options: SignWithEip712signOptions) => Promise<SigningResult>>();
 
 jest.unstable_mockModule('../eip712sign-runner', () => ({
+  buildHdPath,
   signWithEip712sign: mockSignWithEip712sign,
 }));
 
@@ -81,6 +82,21 @@ describe('signDomainAndMessageHash', () => {
 
       expect(res.success).toBe(false);
       expect(res.error).toMatch(pattern);
+      expect(mockSignWithEip712sign).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each([-1, 1.5, Number.NaN, 1e21])(
+    'rejects invalid ledgerAccount (%p) without running eip712sign',
+    async badAccount => {
+      const res = await signDomainAndMessageHash({
+        domainHash: DOMAIN_HASH,
+        messageHash: MESSAGE_HASH,
+        ledgerAccount: badAccount,
+      });
+
+      expect(res.success).toBe(false);
+      expect(res.error).toMatch(/Invalid account index/);
       expect(mockSignWithEip712sign).not.toHaveBeenCalled();
     }
   );

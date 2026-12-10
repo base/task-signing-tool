@@ -1,5 +1,5 @@
 import { jest, describe, it, expect, beforeEach } from '@jest/globals';
-import type { SignWithEip712signOptions } from '../eip712sign-runner';
+import { buildHdPath, type SignWithEip712signOptions } from '../eip712sign-runner';
 import { hashSafeTxTypedData, toEip712Json, type SafeTxTypedData } from '../safe-typed-data';
 import { MIN_EIP712SIGN_VERSION, type SigningResult } from '../types/signing';
 
@@ -7,6 +7,7 @@ const mockSignWithEip712sign =
   jest.fn<(options: SignWithEip712signOptions) => Promise<SigningResult>>();
 
 jest.unstable_mockModule('../eip712sign-runner', () => ({
+  buildHdPath,
   signWithEip712sign: mockSignWithEip712sign,
 }));
 
@@ -78,6 +79,17 @@ describe('signSafeTxWithTrezor', () => {
     expect(res.error).toBeTruthy();
     expect(mockSignWithEip712sign).not.toHaveBeenCalled();
   });
+
+  it.each([-1, 1.5, 1e21])(
+    'rejects invalid accountIndex (%p) without running eip712sign',
+    async badIndex => {
+      const res = await signSafeTxWithTrezor({ typedData, accountIndex: badIndex });
+
+      expect(res.success).toBe(false);
+      expect(res.error).toMatch(/Invalid account index/);
+      expect(mockSignWithEip712sign).not.toHaveBeenCalled();
+    }
+  );
 });
 
 describe('mapTrezorError', () => {
