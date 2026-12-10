@@ -2,6 +2,7 @@ import path from 'path';
 import { TASK_ORIGIN_COMMON_NAMES, TASK_ORIGIN_SIGNATURE_FILE_NAMES } from './constants';
 import { defaultTaskCatalog } from './task-catalog';
 import type { SafeTxTypedData } from './safe-typed-data';
+import { parseForgeCommand } from './forge-command';
 import { StateDiffClient } from './state-diff';
 import { createAbortError } from './abort';
 import { verifyTaskOrigin } from './task-origin-validate';
@@ -54,7 +55,7 @@ async function runStateDiffSimulation(
   safeTxTypedData?: SafeTxTypedData;
 }> {
   console.log('Running state-diff simulation...');
-  const forgeCmd = cfg.cmd.trim().split(/\s+/);
+  const { parts: forgeCmd } = parseForgeCommand(cfg.cmd);
   const stateDiffResult = await stateDiffClient.simulate(
     cfg.rpcUrl,
     forgeCmd,

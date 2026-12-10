@@ -13,7 +13,12 @@ import {
 import { BalanceChange, StateChange, StateOverride, TaskConfig } from './types/index';
 import contractsCfg from './config/contracts.json';
 import { createAbortError } from './abort';
-import { assertRealPathWithinDir } from './path-validation';
+import { assertRealPathWithinDir, assertWithinDir } from './path-validation';
+import {
+  extractScriptFilePath,
+  formatForgeCommand,
+  validateForgeCommandParts,
+} from './forge-command';
 import { buildSafeTxTypedData, type SafeTxTypedData } from './safe-typed-data';
 import { runCommand as runSubprocess, tailOutput, type RunCommandResult } from './subprocess';
 
@@ -142,7 +147,7 @@ export class StateDiffClient {
 
   async simulate(
     rpcUrl: string,
-    forgeCmdParts: string[],
+    forgeCmdParts: readonly string[],
     workdir: string,
     options?: { signal?: AbortSignal }
   ): Promise<{
@@ -150,9 +155,15 @@ export class StateDiffClient {
     forgeOutput: string;
     safeTxTypedData?: SafeTxTypedData;
   }> {
+    const realAllowedDir = await fs.realpath(this.allowedDir);
     // Validate workdir (including resolved symlinks) to prevent path traversal attacks
-    const realWorkdir = await assertRealPathWithinDir(workdir, this.allowedDir);
-    const { command, args, env: envAssignments } = this.extractCommandDetails(forgeCmdParts);
+    const realWorkdir = await assertRealPathWithinDir(workdir, realAllowedDir);
+    const parsedCmd = validateForgeCommandParts(forgeCmdParts);
+    await this.assertScriptTargetWithinAllowedDir(
+      parsedCmd.scriptTarget,
+      realWorkdir,
+      realAllowedDir
+    );
     const stateDiffPath = this.stateDiffFilePath(realWorkdir);
 
     if (options?.signal?.aborted) {
@@ -168,14 +179,14 @@ export class StateDiffClient {
       await this.deleteFile(stateDiffPath);
       shouldCleanup = true;
 
-      const cmd = forgeCmdParts.join(' ');
+      const cmd = formatForgeCommand(parsedCmd);
       console.log(`🔧 Running forge in ${realWorkdir}: ${cmd}`);
 
-      const spawnEnv = { ...process.env, ...envAssignments, RECORD_STATE_DIFF: 'true' };
+      const spawnEnv = { ...process.env, ...parsedCmd.env, RECORD_STATE_DIFF: 'true' };
 
       const { stdout, stderr, stdoutTruncated, code, signal } = await this.runCommand(
-        command,
-        args,
+        parsedCmd.command,
+        parsedCmd.args,
         realWorkdir,
         FORGE_TIMEOUT_MS,
         spawnEnv,
@@ -296,39 +307,27 @@ export class StateDiffClient {
     }
   }
 
-  private extractCommandDetails(commandParts: string[]): {
-    command: string;
-    args: string[];
-    env: Record<string, string>;
-  } {
-    if (commandParts.length === 0) {
-      throw new Error('StateDiffClient::extractCommandDetails: No command provided to execute.');
+  private async assertScriptTargetWithinAllowedDir(
+    scriptTarget: string,
+    realWorkdir: string,
+    realAllowedDir: string
+  ): Promise<void> {
+    const scriptFile = extractScriptFilePath(scriptTarget);
+    assertWithinDir(path.resolve(realWorkdir, scriptFile), realAllowedDir);
+    // Resolve the unnormalized relative path so symlink + `..` segments (e.g. `link/../Evil.s.sol`)
+    // follow symlinks the way the OS kernel does rather than collapsing lexically before realpath.
+    const rawScriptPath = realWorkdir.endsWith(path.sep)
+      ? `${realWorkdir}${scriptFile}`
+      : `${realWorkdir}${path.sep}${scriptFile}`;
+    try {
+      await assertRealPathWithinDir(rawScriptPath, realAllowedDir);
+    } catch (err: unknown) {
+      // Bare contract names (e.g. `forge script Upgrade`) are resolved by Foundry inside `script/`/`src/`
+      // rather than as a direct path under `realWorkdir`, so ENOENT is allowed here.
+      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+        throw err;
+      }
     }
-
-    const envAssignments: Record<string, string> = {};
-    let index = 0;
-
-    const assignmentRegex = /^[A-Za-z_][A-Za-z0-9_]*=/;
-
-    while (index < commandParts.length && assignmentRegex.test(commandParts[index])) {
-      const token = commandParts[index];
-      const eqIdx = token.indexOf('=');
-      const key = token.slice(0, eqIdx);
-      const value = token.slice(eqIdx + 1);
-      envAssignments[key] = value;
-      index += 1;
-    }
-
-    if (index >= commandParts.length) {
-      throw new Error(
-        'StateDiffClient::extractCommandDetails: Command missing after environment assignments.'
-      );
-    }
-
-    const command = commandParts[index];
-    const args = commandParts.slice(index + 1);
-
-    return { command, args, env: envAssignments };
   }
 
   private stateDiffFilePath(workdir: string): string {

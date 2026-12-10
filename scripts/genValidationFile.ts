@@ -1,10 +1,16 @@
 import { StateDiffClient } from '@/lib/state-diff';
+import {
+  ensureForgeVerbosity,
+  formatForgeCommand,
+  parseForgeCommand,
+  setForgeCommandEnv,
+} from '@/lib/forge-command';
+import { findContractDeploymentsRootFrom } from '@/lib/task-catalog';
 import { runWithShutdownSignals } from '@/lib/shutdown-signals';
 import { L2GasEstimator } from '@/lib/l2-gas-estimator';
 import { writeFileSync, mkdirSync } from 'fs';
 import path from 'path';
 import { parseArgs } from 'node:util';
-import { parse as shellParse } from 'shell-quote';
 import { generateDeviceCertificate } from './genTaskOriginSig';
 
 function printUsage(): void {
@@ -105,28 +111,23 @@ async function main() {
     return;
   }
 
-  const tokens = shellParse(forgeCmdFlag);
-  const forgeCmdParts: string[] = tokens.map(t => {
-    if (typeof t !== 'string') {
-      throw new Error(
-        'Unsupported shell token in --forge-cmd. Please provide a simple quoted command string.'
-      );
-    }
-    return t;
-  });
+  let forgeCmd = parseForgeCommand(forgeCmdFlag);
 
   // If L2 gas estimation is enabled, ensure -vvvv flag is present for event output
   if (estimateL2Gas) {
-    const hasVerboseFlag = forgeCmdParts.some(part => part === '-vvvv' || part === '-vvvvv');
-    if (!hasVerboseFlag) {
-      console.log('📝 Adding -vvvv flag to forge command for event output');
-      forgeCmdParts.push('-vvvv');
+    const withVerbosity = ensureForgeVerbosity(forgeCmd, 4);
+    if (withVerbosity.added) {
+      console.log('📝 Ensuring -vvvv verbosity on forge command for event output');
     }
+    forgeCmd = withVerbosity.command;
   }
 
-  const sdc = new StateDiffClient(ledgerId, workdir);
+  // Standby tasks live under `<repo>/standby/evm/...` and are run with `--workdir <repo>/active/evm`.
+  const allowedDir = findContractDeploymentsRootFrom(workdir) ?? workdir;
+
+  const sdc = new StateDiffClient(ledgerId, allowedDir);
   const sim = await runWithShutdownSignals(signal =>
-    sdc.simulate(rpcUrl, forgeCmdParts, workdir, { signal })
+    sdc.simulate(rpcUrl, forgeCmd.parts, workdir, { signal })
   );
   if (sim.aborted) {
     console.error(`Aborted by ${sim.signal}`);
@@ -172,8 +173,10 @@ async function main() {
         console.log(`   Buffer: ${l2GasBuffer}%`);
         console.log(`   Recommended L2_GAS_LIMIT: ${recommendedGasLimit}`);
 
-        // Add L2_GAS_LIMIT to the cmd
-        const updatedCmd = `L2_GAS_LIMIT=${recommendedGasLimit} ${result.cmd}`;
+        // Set or replace L2_GAS_LIMIT in the command's env prefix so an existing assignment cannot shadow it
+        const updatedCmd = formatForgeCommand(
+          setForgeCommandEnv(forgeCmd, 'L2_GAS_LIMIT', recommendedGasLimit.toString())
+        );
 
         resultWithL2Gas = {
           ...result,

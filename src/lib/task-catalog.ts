@@ -23,23 +23,26 @@ function hasTaskLayout(root: string): boolean {
   return isDirectory(path.join(root, 'active', 'evm', 'tasks'));
 }
 
-export function findContractDeploymentsRoot(): string {
-  if (cachedRoot) return cachedRoot;
-
-  let currentDir = process.cwd();
+export function findContractDeploymentsRootFrom(startDir: string): string | null {
+  let currentDir = path.resolve(startDir);
   const root = path.parse(currentDir).root;
 
   while (currentDir !== root) {
     if (hasTaskLayout(currentDir)) {
-      cachedRoot = currentDir;
       return currentDir;
     }
 
     currentDir = path.dirname(currentDir);
   }
 
+  return hasTaskLayout(root) ? root : null;
+}
+
+export function findContractDeploymentsRoot(): string {
+  if (cachedRoot) return cachedRoot;
+
   // Fallback for default behavior when the tool is cloned inside the task repo root.
-  cachedRoot = path.join(process.cwd(), '..');
+  cachedRoot = findContractDeploymentsRootFrom(process.cwd()) ?? path.join(process.cwd(), '..');
   return cachedRoot;
 }
 

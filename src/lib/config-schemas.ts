@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { isAddress, getAddress, Address } from 'viem';
+import { parseForgeCommand } from './forge-command';
 
 /**
  * Validates an Ethereum address using viem's isAddress() which checks both
@@ -73,7 +74,16 @@ export const TaskOriginValidationConfigSchema = z.object({
 });
 
 export const TaskConfigSchema = z.object({
-  cmd: z.string(),
+  cmd: z.string().superRefine((val, ctx) => {
+    try {
+      parseForgeCommand(val);
+    } catch (error) {
+      ctx.addIssue({
+        code: 'custom',
+        message: error instanceof Error ? error.message : 'Invalid forge command',
+      });
+    }
+  }),
   ledgerId: z.number().int().nonnegative(),
   rpcUrl: z.string().url().min(1),
   expectedDomainAndMessageHashes: ExpectedHashesSchema,
