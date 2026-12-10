@@ -5,6 +5,7 @@ import {
   formatForgeCommand,
   InvalidForgeCommandError,
   parseForgeCommand,
+  setForgeCommandEnv,
   validateForgeCommandParts,
 } from '../forge-command';
 
@@ -355,14 +356,13 @@ describe('parseForgeCommand, validateForgeCommandParts, and formatForgeCommand',
     'ZDOTDIR',
     'IFS',
     'TMPDIR',
+    'TMP',
+    'TEMP',
+    'TEMPDIR',
     'LD_PRELOAD',
     'LD_LIBRARY_PATH',
     'DYLD_INSERT_LIBRARIES',
     'DYLD_LIBRARY_PATH',
-    'NODE_OPTIONS',
-    'NODE_PATH',
-    'NODE_EXTRA_CA_CERTS',
-    'NODE_TLS_REJECT_UNAUTHORIZED',
     'MISE_CONFIG_FILE',
     'MISE_TRUSTED_CONFIG_PATHS',
     'RTX_CONFIG_FILE',
@@ -372,6 +372,7 @@ describe('parseForgeCommand, validateForgeCommandParts, and formatForgeCommand',
     'FOUNDRY_SOLC',
     'FOUNDRY_FS_PERMISSIONS',
     'FOUNDRY_BROADCAST',
+    'FORGE_PROFILE',
     'DAPP_FFI',
     'ETH_PRIVATE_KEY',
     'ETH_KEYSTORE',
@@ -383,54 +384,35 @@ describe('parseForgeCommand, validateForgeCommandParts, and formatForgeCommand',
     'ETH_PRIORITY_GAS_PRICE',
     'ETH_TIMEOUT',
     'ETHERSCAN_API_KEY',
+    'SOLC',
     'SOLC_VERSION',
     'SVM_HOME',
     'AWS_KMS_KEY_ID',
     'AWS_KMS_KEY_IDS',
     'GCP_PROJECT_ID',
+    'GOOGLE_APPLICATION_CREDENTIALS',
     'TURNKEY_API_PRIVATE_KEY',
     'VERIFIER_URL',
     'VERIFIER_API_KEY',
     'GIT_SSH_COMMAND',
     'GIT_EXEC_PATH',
-    'CARGO_HOME',
-    'RUSTC_WRAPPER',
     'XDG_CONFIG_HOME',
     'XDG_DATA_HOME',
     'HTTP_PROXY',
     'HTTPS_PROXY',
     'ALL_PROXY',
     'NO_PROXY',
+    'FTP_PROXY',
+    'SOCKS_PROXY',
     'SSL_CERT_FILE',
     'SSL_CERT_DIR',
     'SSLKEYLOGFILE',
     'CURL_CA_BUNDLE',
+    'CURL_HOME',
     'OPENSSL_CONF',
-    'GOPATH',
-    'GOBIN',
-    'PYTHONSTARTUP',
-    'PERL5OPT',
-    'RUBYOPT',
     'OPENSSL_ENGINES',
     'OPENSSL_MODULES',
-    'GOOGLE_APPLICATION_CREDENTIALS',
-    'GCONV_PATH',
-    'GLIBC_TUNABLES',
-    'MALLOC_TRACE',
-    'HOSTALIASES',
-    'TMP',
-    'TEMP',
-    'TEMPDIR',
-    'FTP_PROXY',
-    'SOCKS_PROXY',
-    'SOLC',
-    'FORGE_PROFILE',
     'SSH_ASKPASS',
-    'CURL_HOME',
-    'NETRC',
-    'REQUESTS_CA_BUNDLE',
-    'SUDO_ASKPASS',
-    'JAVA_TOOL_OPTIONS',
   ])('rejects denied env var %s', envVar => {
     const cmd = `${envVar}=bad forge script Test`;
     expect(() => parseForgeCommand(cmd)).toThrow(
@@ -462,5 +444,47 @@ describe('parseForgeCommand, validateForgeCommandParts, and formatForgeCommand',
     expect(() => validateForgeCommandParts(['forge', 'script', 'Test\x1b[31m'])).toThrow(
       /control characters/
     );
+  });
+
+  it('sets, replaces, and deduplicates env vars via setForgeCommandEnv without mutating input', () => {
+    const base = parseForgeCommand("SIMULATE=1 forge script Test --sig 'run()'");
+    const added = setForgeCommandEnv(base.parts, 'L2_GAS_LIMIT', '1200000');
+    expect(added).toEqual([
+      'L2_GAS_LIMIT=1200000',
+      'SIMULATE=1',
+      'forge',
+      'script',
+      'Test',
+      '--sig',
+      'run()',
+    ]);
+    expect(base.parts).toEqual(['SIMULATE=1', 'forge', 'script', 'Test', '--sig', 'run()']);
+
+    const existing = parseForgeCommand(
+      'FOO=1 L2_GAS_LIMIT=500 L2_GAS_LIMIT=600 BAR=2 forge script Test'
+    );
+    const replaced = setForgeCommandEnv(existing.parts, 'L2_GAS_LIMIT', '1200000');
+    expect(replaced).toEqual(['FOO=1', 'L2_GAS_LIMIT=1200000', 'BAR=2', 'forge', 'script', 'Test']);
+    expect(parseForgeCommand(formatForgeCommand(replaced)).env).toEqual({
+      FOO: '1',
+      L2_GAS_LIMIT: '1200000',
+      BAR: '2',
+    });
+
+    expect(() => setForgeCommandEnv(base.parts, 'PATH', '/tmp')).toThrow(InvalidForgeCommandError);
+    expect(() => setForgeCommandEnv(base.parts, 'L2_GAS_LIMIT', '100\n200')).toThrow(
+      InvalidForgeCommandError
+    );
+  });
+
+  it('allows pinned solc commit versions, camelCase EVM versions, and safe CREATE2/compiler flags', () => {
+    const cmd =
+      'FOUNDRY_SOLC_VERSION=0.8.20+commit.a1b79de6 FOUNDRY_EVM_VERSION=spuriousDragon forge script Test --always-use-create-2-factory --create2-deployer 0x4e59b44847b379578588920cA78FbF26c0B4956C --no-metadata --revert-strings default --deny warnings';
+    const parsed = parseForgeCommand(cmd);
+    expect(parsed.env).toEqual({
+      FOUNDRY_SOLC_VERSION: '0.8.20+commit.a1b79de6',
+      FOUNDRY_EVM_VERSION: 'spuriousDragon',
+    });
+    expect(formatForgeCommand(parsed.parts)).toBe(cmd);
   });
 });

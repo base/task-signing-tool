@@ -1,5 +1,10 @@
 import { StateDiffClient } from '@/lib/state-diff';
-import { ensureForgeVerbosity, parseForgeCommand } from '@/lib/forge-command';
+import {
+  ensureForgeVerbosity,
+  formatForgeCommand,
+  parseForgeCommand,
+  setForgeCommandEnv,
+} from '@/lib/forge-command';
 import { findContractDeploymentsRootFrom } from '@/lib/task-catalog';
 import { runWithShutdownSignals } from '@/lib/shutdown-signals';
 import { L2GasEstimator } from '@/lib/l2-gas-estimator';
@@ -169,8 +174,10 @@ async function main() {
         console.log(`   Buffer: ${l2GasBuffer}%`);
         console.log(`   Recommended L2_GAS_LIMIT: ${recommendedGasLimit}`);
 
-        // Add L2_GAS_LIMIT to the cmd
-        const updatedCmd = `L2_GAS_LIMIT=${recommendedGasLimit} ${result.cmd}`;
+        // Set or replace L2_GAS_LIMIT in the command's env prefix so an existing assignment cannot shadow it
+        const updatedCmd = formatForgeCommand(
+          setForgeCommandEnv(forgeCmdParts, 'L2_GAS_LIMIT', recommendedGasLimit.toString())
+        );
 
         resultWithL2Gas = {
           ...result,

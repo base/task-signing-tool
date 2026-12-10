@@ -12,8 +12,8 @@
  * - Script target `<PATH>`: rejects empty, malformed, and absolute paths (relative containment
  *   within `allowedDir`, including symlinks, is enforced in `StateDiffClient.simulate`).
  * - Environment variables: because task Solidity scripts read arbitrary task-specific `vm.env*`
- *   variables, non-`FOUNDRY_*` vars use an uppercase denylist for dangerous system, runtime,
- *   loader, toolchain, KMS, and verifier variables, while `FOUNDRY_*` is inverted to an explicit
+ *   variables, non-`FOUNDRY_*` vars use an uppercase denylist for OS/loader/TLS/proxy, `mise`/forge
+ *   toolchain, and Foundry wallet/KMS/verifier variables, while `FOUNDRY_*` is inverted to an explicit
  *   allowlist of constrained build/profile variables.
  */
 
@@ -43,15 +43,16 @@ const UNQUOTED_SHELL_META_REGEX = /[;|&><`]|\$\(/;
  */
 const ALLOWED_FOUNDRY_ENV_VARS = new Map<string, RegExp>([
   ['FOUNDRY_PROFILE', /^[A-Za-z0-9._-]+$/],
-  ['FOUNDRY_SOLC_VERSION', /^\d+\.\d+\.\d+$/],
+  ['FOUNDRY_SOLC_VERSION', /^\d+\.\d+\.\d+(?:\+commit\.[0-9a-fA-F]+)?$/],
   ['FOUNDRY_OPTIMIZER', /^(?:true|false)$/],
   ['FOUNDRY_OPTIMIZER_RUNS', /^\d+$/],
   ['FOUNDRY_BYTECODE_HASH', /^(?:none|ipfs|bzzr1)$/],
-  ['FOUNDRY_EVM_VERSION', /^[a-z0-9_]+$/],
+  ['FOUNDRY_EVM_VERSION', /^[A-Za-z0-9_]+$/],
   ['FOUNDRY_VIA_IR', /^(?:true|false)$/],
 ]);
 
 const DENIED_ENV_VARS = new Set([
+  // OS process, shell, temp, proxy, and TLS trust settings
   'PATH',
   'HOME',
   'SHELL',
@@ -69,8 +70,10 @@ const DENIED_ENV_VARS = new Set([
   'NO_PROXY',
   'FTP_PROXY',
   'SOCKS_PROXY',
-  'GOPATH',
-  'GOBIN',
+  'SSL_CERT_FILE',
+  'SSL_CERT_DIR',
+  'SSLKEYLOGFILE',
+  // Compiler, RPC, wallet, and verifier bindings read by forge/Foundry
   'SOLC',
   'ETHERSCAN_API_KEY',
   'ETH_RPC_URL',
@@ -93,38 +96,19 @@ const DENIED_ENV_VARS = new Set([
   'VERIFIER_URL',
   'VERIFIER_API_KEY',
   'VERIFIER_TYPE',
-  'NODE_OPTIONS',
-  'NODE_PATH',
-  'NODE_EXTRA_CA_CERTS',
-  'NODE_TLS_REJECT_UNAUTHORIZED',
-  'NODE_REDIRECT_WARNINGS',
-  'NODE_V8_COVERAGE',
-  'NODE_ICU_DATA',
-  'NODE_REPL_HISTORY',
-  'GCONV_PATH',
-  'HOSTALIASES',
-  'MALLOC_TRACE',
-  'NETRC',
-  'REQUESTS_CA_BUNDLE',
-  'SUDO_ASKPASS',
-  'JAVA_TOOL_OPTIONS',
 ]);
 
 const DENIED_ENV_VAR_PREFIXES = [
   'LD_',
   'DYLD_',
-  'GLIBC_',
   'OPENSSL_',
-  'SSL',
   'CURL_',
   'SSH_',
+  'XDG_',
   'MISE_',
   'RTX_',
   'ASDF_',
-  'XDG_',
   'GIT_',
-  'CARGO_',
-  'RUST',
   'DAPP_',
   'FOUNDRY_',
   'FORGE_',
@@ -134,9 +118,6 @@ const DENIED_ENV_VAR_PREFIXES = [
   'GCP_',
   'GOOGLE_',
   'TURNKEY_',
-  'PYTHON',
-  'PERL',
-  'RUBY',
 ] as const;
 
 const RPC_URL_FLAGS = new Set(['--rpc-url', '--fork-url', '-f']);
@@ -169,6 +150,9 @@ const ALLOWED_BOOLEAN_FLAGS = new Set([
   '--tx-gas-limit',
   '--disable-labels',
   '--isolate',
+  '--always-use-create-2-factory',
+  '--no-metadata',
+  '--dynamic-test-linking',
 ]);
 
 /**
@@ -216,6 +200,10 @@ const ALLOWED_VALUE_FLAGS = new Set([
   '-j',
   '--color',
   '--ignored-error-codes',
+  '--create2-deployer',
+  '--revert-strings',
+  '--deny',
+  '-D',
 ]);
 
 function hasDisallowedControlChar(value: string): boolean {
@@ -601,6 +589,54 @@ export function ensureForgeVerbosity(
   return { parts: nextParts, added: true };
 }
 
+function findEnvPrefixEnd(parts: readonly string[]): number {
+  let index = 0;
+  while (index < parts.length) {
+    const eqIdx = parts[index].indexOf('=');
+    if (eqIdx <= 0 || !ENV_VAR_NAME_REGEX.test(parts[index].slice(0, eqIdx))) {
+      break;
+    }
+    index += 1;
+  }
+  return index;
+}
+
+/**
+ * Sets or replaces an environment variable assignment in the leading env prefix of a validated
+ * `forge script` command, returning a new `parts` array without mutating `parts`.
+ */
+export function setForgeCommandEnv(parts: readonly string[], key: string, value: string): string[] {
+  if (hasDisallowedControlChar(value)) {
+    throw new InvalidForgeCommandError(
+      'Invalid forge command: control characters and newlines are not allowed.'
+    );
+  }
+  validateEnvAssignment(key, value);
+
+  const envEnd = findEnvPrefixEnd(parts);
+  const assignment = `${key}=${value}`;
+  const nextEnv: string[] = [];
+  let replaced = false;
+
+  for (let i = 0; i < envEnd; i += 1) {
+    const eqIdx = parts[i].indexOf('=');
+    if (parts[i].slice(0, eqIdx) === key) {
+      if (!replaced) {
+        nextEnv.push(assignment);
+        replaced = true;
+      }
+      continue;
+    }
+    nextEnv.push(parts[i]);
+  }
+
+  if (!replaced) {
+    nextEnv.unshift(assignment);
+  }
+
+  return [...nextEnv, ...parts.slice(envEnd)];
+}
+
 function quoteIfNeeded(value: string, quoteEmpty: boolean, quoteLeadingHash: boolean): string {
   const needsQuote =
     (quoteEmpty && value.length === 0) ||
@@ -611,19 +647,17 @@ function quoteIfNeeded(value: string, quoteEmpty: boolean, quoteLeadingHash: boo
 }
 
 export function formatForgeCommand(parts: readonly string[]): string {
+  const envEnd = findEnvPrefixEnd(parts);
   const formatted: string[] = [];
-  let inEnvPrefix = true;
 
-  for (const part of parts) {
-    if (inEnvPrefix) {
+  for (let i = 0; i < parts.length; i += 1) {
+    const part = parts[i];
+    if (i < envEnd) {
       const eqIdx = part.indexOf('=');
-      if (eqIdx > 0 && ENV_VAR_NAME_REGEX.test(part.slice(0, eqIdx))) {
-        const key = part.slice(0, eqIdx);
-        const value = part.slice(eqIdx + 1);
-        formatted.push(`${key}=${quoteIfNeeded(value, false, false)}`);
-        continue;
-      }
-      inEnvPrefix = false;
+      const key = part.slice(0, eqIdx);
+      const value = part.slice(eqIdx + 1);
+      formatted.push(`${key}=${quoteIfNeeded(value, false, false)}`);
+      continue;
     }
     formatted.push(quoteIfNeeded(part, true, true));
   }

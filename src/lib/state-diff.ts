@@ -323,6 +323,8 @@ export class StateDiffClient {
       const realScript = await fs.realpath(rawScriptPath);
       assertWithinDir(realScript, realAllowedDir);
     } catch (err: unknown) {
+      // Bare contract names (e.g. `forge script Upgrade`) are resolved by Foundry inside `script/`/`src/`
+      // rather than as a direct path under `realWorkdir`, so ENOENT is allowed here.
       if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
         throw err;
       }
