@@ -263,12 +263,12 @@ export const ValidationResults: React.FC<ValidationResultsProps> = ({
             Validation Results
           </h2>
           <div className="flex items-center gap-4 mt-2 w-full max-w-md">
-            <div className="h-2 flex-1 rounded-full bg-gray-200 overflow-hidden">
-              <div
-                className="h-full bg-[var(--cds-primary)] transition-all duration-300 ease-out"
-                style={{ width: `${((currentIndex + 1) / totalItems) * 100}%` }}
-              />
-            </div>
+            <progress
+              aria-label="Validation review progress"
+              value={currentIndex + 1}
+              max={totalItems}
+              className="h-2 flex-1 appearance-none overflow-hidden rounded-full bg-gray-200 [&::-webkit-progress-bar]:rounded-full [&::-webkit-progress-bar]:bg-gray-200 [&::-webkit-progress-value]:rounded-full [&::-webkit-progress-value]:bg-[var(--cds-primary)] [&::-webkit-progress-value]:transition-all [&::-webkit-progress-value]:duration-300 [&::-webkit-progress-value]:ease-out [&::-moz-progress-bar]:rounded-full [&::-moz-progress-bar]:bg-[var(--cds-primary)]"
+            />
             <span className="text-sm font-medium text-[var(--cds-text-secondary)]">
               {Math.round(((currentIndex + 1) / totalItems) * 100)}%
             </span>
