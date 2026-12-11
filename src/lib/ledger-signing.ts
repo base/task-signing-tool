@@ -1,114 +1,60 @@
-import { execFile } from 'child_process';
-import { promisify } from 'util';
-import { join } from 'path';
-import { homedir } from 'os';
-import { existsSync } from 'fs';
+import type { Hex } from 'viem';
+import { buildHdPath, signWithEip712sign } from './eip712sign-runner';
 import type { SigningResult } from './types/signing';
 
 export interface LedgerSigningOptions {
   domainHash: string;
   messageHash: string;
   ledgerAccount?: number;
+  signal?: AbortSignal;
 }
 
 export type LedgerSigningResult = SigningResult;
 
-interface ExecFileError extends Error {
-  code?: number | string;
-  stdout?: string;
-  stderr?: string;
-}
-
-const execFileAsync = promisify(execFile);
-
-interface RunEip712signResult {
-  success: boolean;
-  stdout?: string;
-  stderr?: string;
-}
+const HASH_PATTERN = /^0x[a-fA-F0-9]{64}$/;
 
 export async function signDomainAndMessageHash(
   options: LedgerSigningOptions
 ): Promise<LedgerSigningResult> {
-  const { domainHash, messageHash, ledgerAccount = 0 } = options;
-  const hdPath = `m/44'/60'/${ledgerAccount}'/0/0`;
+  const { domainHash, messageHash, ledgerAccount = 0, signal } = options;
 
-  try {
-    validateHash('domain hash', domainHash);
-    validateHash('message hash', messageHash);
-
-    const dataToSign = `0x1901${domainHash.slice(2)}${messageHash.slice(2)}`;
-
-    const result = await runEip712sign(['--ledger', '--hd-paths', hdPath, '--data', dataToSign]);
-
-    if (result.success) {
-      const parsed = parseSignatureOutput(result.stdout);
-
-      if (parsed) {
-        return {
-          success: true,
-          data: dataToSign,
-          signer: parsed.signer,
-          signature: parsed.signature,
-        };
-      }
-
-      return {
-        success: false,
-        error: `Could not extract signature from eip712sign output. Output was: ${result.stdout}`,
-      };
-    }
-
-    const errorMessage = mapLedgerError(result.stderr);
-
+  if (!HASH_PATTERN.test(domainHash)) {
     return {
       success: false,
-      error: errorMessage,
+      error: 'LedgerSigningLib::signDomainAndMessageHash: Invalid domain hash format',
     };
+  }
+  if (!HASH_PATTERN.test(messageHash)) {
+    return {
+      success: false,
+      error: 'LedgerSigningLib::signDomainAndMessageHash: Invalid message hash format',
+    };
+  }
+
+  let hdPath: string;
+  try {
+    hdPath = buildHdPath(ledgerAccount);
   } catch (error) {
     return {
       success: false,
-      error: error instanceof Error ? error.message : 'Unknown error during Ledger signing',
+      error:
+        error instanceof Error
+          ? `LedgerSigningLib::signDomainAndMessageHash: ${error.message}`
+          : 'LedgerSigningLib::signDomainAndMessageHash: Invalid account index',
     };
   }
+  const dataToSign = `0x1901${domainHash.slice(2)}${messageHash.slice(2)}` as Hex;
+
+  return signWithEip712sign({
+    args: ['--ledger', '--hd-paths', hdPath, '--data', dataToSign],
+    expectedData: dataToSign,
+    deviceName: 'Ledger',
+    mapError: mapLedgerError,
+    signal,
+  });
 }
 
-export async function checkLedgerAvailability(): Promise<boolean> {
-  try {
-    const result = await runEip712sign(['--help']);
-    return result.success;
-  } catch {
-    return false;
-  }
-}
-
-function validateHash(name: string, value: string) {
-  if (!value.startsWith('0x') || value.length !== 66) {
-    throw new Error(`LedgerSigningLib::signDomainAndMessageHash: Invalid ${name} format`);
-  }
-}
-
-function parseSignatureOutput(output?: string) {
-  if (!output) {
-    return null;
-  }
-
-  const signatureMatch = output.match(/Signature:\s*(0x[a-fA-F0-9]{130}|[a-fA-F0-9]{130})/);
-  const signerMatch = output.match(/Signer:\s*(0x[a-fA-F0-9]{40})/);
-
-  if (!signatureMatch || !signerMatch) {
-    return null;
-  }
-
-  const signature = signatureMatch[1];
-
-  return {
-    signature,
-    signer: signerMatch[1],
-  };
-}
-
-function mapLedgerError(stderr?: string) {
+export function mapLedgerError(stderr?: string): string {
   const fallback = 'Unknown error during Ledger signing';
 
   if (!stderr) {
@@ -119,8 +65,8 @@ function mapLedgerError(stderr?: string) {
     return 'Please unlock your Ledger device and open the Ethereum app';
   }
 
-  if (/no such file or directory/i.test(stderr) || /not found/i.test(stderr)) {
-    return 'eip712sign binary not found. Please ensure it is installed and in your PATH or GOPATH/bin.';
+  if (/no hardware wallets found/i.test(stderr)) {
+    return 'No Ledger found. Connect and unlock your Ledger via USB, and open the Ethereum app.';
   }
 
   if (/user denied/i.test(stderr)) {
@@ -129,59 +75,4 @@ function mapLedgerError(stderr?: string) {
 
   const trimmed = stderr.trim();
   return trimmed.length > 0 ? trimmed : fallback;
-}
-
-async function runEip712sign(args: string[]): Promise<RunEip712signResult> {
-  const command = getEip712SignPath();
-  try {
-    const { stdout } = await execFileAsync(command, args, {
-      encoding: 'utf8',
-      maxBuffer: 10 * 1024 * 1024,
-    });
-
-    return {
-      success: true,
-      stdout,
-    };
-  } catch (error) {
-    if (isExecFileError(error)) {
-      const stderr = typeof error.stderr === 'string' ? error.stderr : undefined;
-
-      return {
-        success: false,
-        stderr: stderr ?? error.message,
-      };
-    }
-
-    throw error;
-  }
-}
-
-export function getEip712SignPath(): string {
-  // Try GOPATH first
-  if (process.env.GOPATH) {
-    const path = join(process.env.GOPATH, 'bin', 'eip712sign');
-    if (existsSync(path)) {
-      return path;
-    }
-  }
-
-  // Try default GOPATH
-  const home = homedir();
-  const defaultPath = join(home, 'go', 'bin', 'eip712sign');
-  if (existsSync(defaultPath)) {
-    return defaultPath;
-  }
-
-  // Fallback to PATH
-  return 'eip712sign';
-}
-
-function isExecFileError(error: unknown): error is ExecFileError {
-  return (
-    error instanceof Error &&
-    (Object.prototype.hasOwnProperty.call(error, 'stderr') ||
-      Object.prototype.hasOwnProperty.call(error, 'stdout') ||
-      Object.prototype.hasOwnProperty.call(error, 'code'))
-  );
 }

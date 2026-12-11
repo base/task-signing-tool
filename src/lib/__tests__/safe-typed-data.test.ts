@@ -179,4 +179,28 @@ describe('toEip712Json', () => {
     expect(message.operation).toBe(typed.message.operation);
     expect(message.data).toBe(typed.message.data);
   });
+
+  it('rejects malformed fields and omits unexpected message properties', () => {
+    const withExtra = {
+      ...typed,
+      message: { ...typed.message, extra: 'should-be-dropped' },
+    } as SafeTxTypedData;
+    expect(toEip712Json(withExtra).message).not.toHaveProperty('extra');
+
+    expect(() =>
+      toEip712Json({ ...typed, message: { ...typed.message, to: 'not-an-address' } })
+    ).toThrow(/Invalid message\.to/);
+    expect(() => toEip712Json({ ...typed, message: { ...typed.message, data: '0x123' } })).toThrow(
+      /Invalid message\.data/
+    );
+    expect(() => toEip712Json({ ...typed, message: { ...typed.message, value: '-1' } })).toThrow(
+      /Invalid uint256/
+    );
+    expect(() =>
+      toEip712Json({
+        ...typed,
+        message: { ...typed.message, operation: 2 as unknown as 0 | 1 },
+      })
+    ).toThrow(/SafeTx operation must be 0 or 1/);
+  });
 });

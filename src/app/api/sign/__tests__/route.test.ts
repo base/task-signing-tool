@@ -5,12 +5,10 @@ import type { LedgerSigningOptions, LedgerSigningResult } from '@/lib/ledger-sig
 import type { TrezorSigningOptions } from '@/lib/trezor-signing';
 import { hashSafeTxTypedData, type SafeTxTypedData } from '@/lib/safe-typed-data';
 
-const mockCheckLedgerAvailability = jest.fn<() => Promise<boolean>>();
 const mockSignDomainAndMessageHash =
   jest.fn<(options: LedgerSigningOptions) => Promise<LedgerSigningResult>>();
 
 jest.unstable_mockModule('@/lib/ledger-signing', () => ({
-  checkLedgerAvailability: mockCheckLedgerAvailability,
   signDomainAndMessageHash: mockSignDomainAndMessageHash,
 }));
 
@@ -37,7 +35,6 @@ function createRequest(body: Record<string, unknown>): NextRequest {
 describe('POST /api/sign', () => {
   beforeEach(() => {
     jest.clearAllMocks();
-    mockCheckLedgerAvailability.mockResolvedValue(true);
     mockSignDomainAndMessageHash.mockResolvedValue({
       success: true,
       data: '0x1901' + 'a'.repeat(64) + 'b'.repeat(64),
@@ -206,6 +203,7 @@ describe('POST /api/sign', () => {
         domainHash: VALID_DOMAIN_HASH,
         messageHash: VALID_MESSAGE_HASH,
         ledgerAccount: 2,
+        signal: expect.any(AbortSignal),
       });
     });
 
@@ -216,25 +214,11 @@ describe('POST /api/sign', () => {
           messageHash: VALID_MESSAGE_HASH,
         })
       );
-      expect(mockCheckLedgerAvailability).not.toHaveBeenCalled();
       expect(mockSignDomainAndMessageHash).not.toHaveBeenCalled();
     });
   });
 
   describe('post-validation', () => {
-    it('returns 500 when ledger unavailable', async () => {
-      mockCheckLedgerAvailability.mockResolvedValue(false);
-      const res = await POST(
-        createRequest({
-          domainHash: VALID_DOMAIN_HASH,
-          messageHash: VALID_MESSAGE_HASH,
-        })
-      );
-      expect(res.status).toBe(500);
-      const body = await res.json();
-      expect(body.error).toMatch(/eip712sign binary not found/i);
-    });
-
     it('returns 500 when signing fails', async () => {
       mockSignDomainAndMessageHash.mockResolvedValue({
         success: false,
@@ -249,6 +233,28 @@ describe('POST /api/sign', () => {
       expect(res.status).toBe(500);
       const body = await res.json();
       expect(body.error).toBe('Signing failed');
+    });
+
+    it('returns 499 when the request is aborted during signing', async () => {
+      const controller = new AbortController();
+      mockSignDomainAndMessageHash.mockImplementation(async ({ signal }) => {
+        controller.abort();
+        expect(signal?.aborted).toBe(true);
+        return { success: false, error: 'Ledger signing was cancelled' };
+      });
+      const res = await POST(
+        new NextRequest('http://localhost/api/sign', {
+          method: 'POST',
+          body: JSON.stringify({
+            domainHash: VALID_DOMAIN_HASH,
+            messageHash: VALID_MESSAGE_HASH,
+          }),
+          headers: { 'Content-Type': 'application/json' },
+          signal: controller.signal,
+        })
+      );
+      expect(res.status).toBe(499);
+      expect((await res.json()).error).toBe('Ledger signing was cancelled');
     });
   });
 
@@ -285,7 +291,11 @@ describe('POST /api/sign', () => {
         createRequest({ device: 'trezor', domainHash, messageHash, ledgerAccount: 2, typedData })
       );
       expect(res.status).toBe(200);
-      expect(mockSignSafeTxWithTrezor).toHaveBeenCalledWith({ typedData, accountIndex: 2 });
+      expect(mockSignSafeTxWithTrezor).toHaveBeenCalledWith({
+        typedData,
+        accountIndex: 2,
+        signal: expect.any(AbortSignal),
+      });
       expect(mockSignDomainAndMessageHash).not.toHaveBeenCalled();
     });
 

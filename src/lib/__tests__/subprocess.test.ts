@@ -3,7 +3,7 @@ import { promises as fs } from 'fs';
 import os from 'os';
 import path from 'path';
 import { isAbortError } from '../abort';
-import { runCommand, tailOutput } from '../subprocess';
+import { CommandTimeoutError, runCommand, tailOutput } from '../subprocess';
 import { waitForFile, waitForPidFile, waitForProcessExit } from './process-helpers';
 
 describe('runCommand', () => {
@@ -74,6 +74,7 @@ describe('runCommand', () => {
       caught = err;
     }
     expect(caught).toBeInstanceOf(Error);
+    expect(caught).toBeInstanceOf(CommandTimeoutError);
     expect(isAbortError(caught)).toBe(false);
     const errorMessage = (caught as Error).message;
     expect(errorMessage).toMatch(/timed out after 800ms/);

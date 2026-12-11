@@ -1,15 +1,13 @@
-import {
-  checkLedgerAvailability,
-  LedgerSigningOptions,
-  signDomainAndMessageHash,
-} from '@/lib/ledger-signing';
+import { LedgerSigningOptions, signDomainAndMessageHash } from '@/lib/ledger-signing';
 import { signSafeTxWithTrezor } from '@/lib/trezor-signing';
 import { SafeTxTypedDataSchema, safeTxTypedDataMatches } from '@/lib/safe-typed-data';
 import { HashSchema } from '@/lib/config-schemas';
 import type { HardwareWallet } from '@/lib/types/signing';
 import { NextRequest, NextResponse } from 'next/server';
 
-type SignRequestBody = Partial<LedgerSigningOptions> & {
+type SignRequestBody = Partial<
+  Pick<LedgerSigningOptions, 'domainHash' | 'messageHash' | 'ledgerAccount'>
+> & {
   device?: HardwareWallet;
   typedData?: unknown;
 };
@@ -54,7 +52,7 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    if (!Number.isInteger(ledgerAccount) || ledgerAccount < 0) {
+    if (!Number.isSafeInteger(ledgerAccount) || ledgerAccount < 0) {
       return NextResponse.json(
         { error: 'Invalid ledgerAccount: must be a non-negative integer' },
         { status: 400 }
@@ -74,7 +72,12 @@ export async function POST(req: NextRequest) {
       }
 
       // The device signs the typed data, so it must hash to exactly what was validated.
-      if (!safeTxTypedDataMatches(parsed.data, { domainHash, messageHash })) {
+      if (
+        !safeTxTypedDataMatches(parsed.data, {
+          domainHash: domainResult.data,
+          messageHash: messageResult.data,
+        })
+      ) {
         return NextResponse.json(
           { error: 'typedData does not hash to the provided domainHash/messageHash' },
           { status: 400 }
@@ -84,30 +87,26 @@ export async function POST(req: NextRequest) {
       const result = await signSafeTxWithTrezor({
         typedData: parsed.data,
         accountIndex: ledgerAccount,
+        signal: req.signal,
       });
       if (!result.success) {
-        return NextResponse.json({ error: result.error }, { status: 500 });
+        return NextResponse.json(
+          { error: result.error },
+          { status: req.signal.aborted ? 499 : 500 }
+        );
       }
       return NextResponse.json(result, { status: 200 });
     }
 
-    if (!(await checkLedgerAvailability())) {
-      return NextResponse.json(
-        {
-          error: 'eip712sign binary not found. Install it and ensure it is on PATH or GOPATH/bin.',
-        },
-        { status: 500 }
-      );
-    }
-
     const result = await signDomainAndMessageHash({
-      domainHash,
-      messageHash,
+      domainHash: domainResult.data,
+      messageHash: messageResult.data,
       ledgerAccount,
+      signal: req.signal,
     });
 
     if (!result.success) {
-      return NextResponse.json({ error: result.error }, { status: 500 });
+      return NextResponse.json({ error: result.error }, { status: req.signal.aborted ? 499 : 500 });
     }
 
     return NextResponse.json(result, { status: 200 });

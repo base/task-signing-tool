@@ -1,30 +1,18 @@
 import { jest, describe, it, expect, beforeEach } from '@jest/globals';
-import { keccak256, serializeSignature, type Hex } from 'viem';
-import { privateKeyToAccount, sign } from 'viem/accounts';
-import type { SafeTxTypedData } from '../safe-typed-data';
+import { buildHdPath, type SignWithEip712signOptions } from '../eip712sign-runner';
+import { hashSafeTxTypedData, toEip712Json, type SafeTxTypedData } from '../safe-typed-data';
+import { MIN_EIP712SIGN_VERSION, type SigningResult } from '../types/signing';
 
-type ExecCallback = (
-  error: (Error & { killed?: boolean }) | null,
-  stdout: string,
-  stderr: string
-) => void;
+const mockSignWithEip712sign =
+  jest.fn<(options: SignWithEip712signOptions) => Promise<SigningResult>>();
 
-let nextResult: { error: (Error & { killed?: boolean }) | null; stdout: string; stderr: string };
-let lastArgs: string[] = [];
-
-const mockExecFile = jest.fn((_cmd: string, args: string[], _opts: unknown, cb: ExecCallback) => {
-  lastArgs = args;
-  setImmediate(() => cb(nextResult.error, nextResult.stdout, nextResult.stderr));
-  return { stdin: { end: jest.fn() } };
-});
-
-jest.unstable_mockModule('child_process', () => ({ execFile: mockExecFile }));
+jest.unstable_mockModule('../eip712sign-runner', () => ({
+  buildHdPath,
+  signWithEip712sign: mockSignWithEip712sign,
+}));
 
 const { signSafeTxWithTrezor, mapTrezorError } = await import('../trezor-signing');
-const { hashSafeTxTypedData, toEip712Json } = await import('../safe-typed-data');
 
-const PRIVATE_KEY = ('0x' + '11'.repeat(32)) as Hex;
-const account = privateKeyToAccount(PRIVATE_KEY);
 const ZERO = '0x0000000000000000000000000000000000000000';
 
 const typedData: SafeTxTypedData = {
@@ -43,128 +31,65 @@ const typedData: SafeTxTypedData = {
   },
 };
 
-async function deviceSignature(): Promise<{ data: Hex; signature: Hex }> {
-  const { domainHash, messageHash } = hashSafeTxTypedData(typedData);
-  const data = `0x1901${domainHash.slice(2)}${messageHash.slice(2)}` as Hex;
-  const signature = serializeSignature(
-    await sign({ hash: keccak256(data), privateKey: PRIVATE_KEY })
-  );
-  return { data, signature };
-}
-
-/** stdout shaped like eip712sign v0.0.16 after a successful typed-data signature. */
-function eip712signOutput(o: { data: string; signer: string; signature: string }): string {
-  return [
-    `Domain hash: 0x${o.data.slice(6, 70)}`,
-    `Message hash: 0x${o.data.slice(70)}`,
-    `Signing as: ${o.signer}`,
-    '',
-    'Data sent to device, awaiting signature...done',
-    '',
-    'Typed: 0x7b7d',
-    `Data: ${o.data}`,
-    `Signer: ${o.signer}`,
-    `Signature: ${o.signature}`,
-    '',
-  ].join('\n');
-}
-
 describe('signSafeTxWithTrezor', () => {
   beforeEach(() => {
     jest.clearAllMocks();
-  });
-
-  it('signs the full typed data with eip712sign --trezor', async () => {
-    const { data, signature } = await deviceSignature();
-    nextResult = {
-      error: null,
-      stdout: eip712signOutput({ data, signer: account.address, signature: signature.slice(2) }),
-      stderr: '',
-    };
-
-    const res = await signSafeTxWithTrezor({ typedData, accountIndex: 3 });
-
-    expect(res).toEqual({
+    mockSignWithEip712sign.mockResolvedValue({
       success: true,
-      data,
-      signer: account.address,
-      signature: signature.slice(2),
+      data: '0x1901' + 'aa'.repeat(64),
+      signer: '0x' + '1'.repeat(40),
+      signature: 'ab'.repeat(64) + '1b',
     });
-    expect(lastArgs.slice(0, 4)).toEqual(['--trezor', '--hd-paths', "m/44'/60'/3'/0/0", '--data']);
-    expect(JSON.parse(lastArgs[4])).toEqual(toEip712Json(typedData));
   });
 
-  it('normalizes device v = 0/1 to 27/28', async () => {
-    const { data, signature } = await deviceSignature();
-    const v = signature.slice(-2) === '1b' ? '00' : '01';
-    nextResult = {
-      error: null,
-      stdout: eip712signOutput({
-        data,
-        signer: account.address,
-        signature: signature.slice(2, -2) + v,
-      }),
-      stderr: '',
-    };
-    const res = await signSafeTxWithTrezor({ typedData });
-    expect(res).toMatchObject({ success: true, signature: signature.slice(2) });
+  it('delegates to signWithEip712sign with Trezor args, expectedData, signal, and recovery formatter', async () => {
+    const controller = new AbortController();
+    const { domainHash, messageHash } = hashSafeTxTypedData(typedData);
+    const expectedData = `0x1901${domainHash.slice(2)}${messageHash.slice(2)}`;
+
+    const res = await signSafeTxWithTrezor({
+      typedData,
+      accountIndex: 3,
+      signal: controller.signal,
+    });
+
+    expect(res.success).toBe(true);
+    expect(mockSignWithEip712sign).toHaveBeenCalledTimes(1);
+    const call = mockSignWithEip712sign.mock.calls[0][0];
+    expect(call.args.slice(0, 4)).toEqual(['--trezor', '--hd-paths', "m/44'/60'/3'/0/0", '--data']);
+    expect(JSON.parse(call.args[4])).toEqual(toEip712Json(typedData));
+    expect(call.expectedData).toBe(expectedData);
+    expect(call.deviceName).toBe('Trezor');
+    expect(call.mapError).toBe(mapTrezorError);
+    expect(call.signal).toBe(controller.signal);
+    expect(call.formatRecoveryMismatch?.('0xaaa', '0xbbb')).toMatch(
+      new RegExp(`recovers to 0xaaa, expected 0xbbb.*older than ${MIN_EIP712SIGN_VERSION}`)
+    );
   });
 
-  it('rejects a signature that does not recover to the reported signer', async () => {
-    const { data, signature } = await deviceSignature();
-    nextResult = {
-      error: null,
-      stdout: eip712signOutput({
-        data,
-        signer: '0x' + '2'.repeat(40),
-        signature: signature.slice(2),
-      }),
-      stderr: '',
-    };
-    const res = await signSafeTxWithTrezor({ typedData });
+  it('returns an error result instead of throwing if typedData cannot be hashed', async () => {
+    const badTypedData = {
+      ...typedData,
+      message: { ...typedData.message, value: 'not-a-uint' },
+    } as SafeTxTypedData;
+
+    const res = await signSafeTxWithTrezor({ typedData: badTypedData });
+
     expect(res.success).toBe(false);
-    expect(res.error).toMatch(/recovers to .*older than v0\.0\.16/);
+    expect(res.error).toBeTruthy();
+    expect(mockSignWithEip712sign).not.toHaveBeenCalled();
   });
 
-  it('rejects output for different hashes than the validated ones', async () => {
-    const { signature } = await deviceSignature();
-    nextResult = {
-      error: null,
-      stdout: eip712signOutput({
-        data: '0x1901' + 'ab'.repeat(64),
-        signer: account.address,
-        signature: signature.slice(2),
-      }),
-      stderr: '',
-    };
-    const res = await signSafeTxWithTrezor({ typedData });
-    expect(res.success).toBe(false);
-    expect(res.error).toMatch(/eip712sign signed .* expected/);
-  });
+  it.each([-1, 1.5, 1e21])(
+    'rejects invalid accountIndex (%p) without running eip712sign',
+    async badIndex => {
+      const res = await signSafeTxWithTrezor({ typedData, accountIndex: badIndex });
 
-  it('fails on unparseable output', async () => {
-    nextResult = { error: null, stdout: 'Signer: 0xabc', stderr: '' };
-    const res = await signSafeTxWithTrezor({ typedData });
-    expect(res.success).toBe(false);
-    expect(res.error).toMatch(/Could not extract signature/);
-  });
-
-  it('maps device errors', async () => {
-    nextResult = {
-      error: new Error('exit 1'),
-      stdout: '',
-      stderr: '2026/10/21 10:00:00 Error signing data: trezor: Action cancelled by user',
-    };
-    const res = await signSafeTxWithTrezor({ typedData });
-    expect(res).toEqual({ success: false, error: 'Signing was cancelled on the Trezor device' });
-  });
-
-  it('reports timeouts', async () => {
-    const err = Object.assign(new Error('killed'), { killed: true });
-    nextResult = { error: err, stdout: '', stderr: '' };
-    const res = await signSafeTxWithTrezor({ typedData });
-    expect(res.error).toMatch(/Timed out/);
-  });
+      expect(res.success).toBe(false);
+      expect(res.error).toMatch(/Invalid account index/);
+      expect(mockSignWithEip712sign).not.toHaveBeenCalled();
+    }
+  );
 });
 
 describe('mapTrezorError', () => {
@@ -175,15 +100,20 @@ describe('mapTrezorError', () => {
       'Error creating signer: no hardware wallets found, please connect your device',
       /No Trezor found/,
     ],
-    ['spawn eip712sign ENOENT', /eip712sign not found/],
     ['LIBUSB_ERROR_ACCESS', /Close Trezor Suite/],
     ['Error signing data: trezor: Message hash mismatch', /different message hash.*Do not retry/],
     [
       'error opening device: trezor: expected reply types [Success], got Features',
       /Unplug and reconnect/,
     ],
-    ['something else', /something else/],
-  ])('%s', (stderr, expected) => {
+    [
+      '2026/10/21 10:00:00 Error signing data: trezor: Action cancelled by user',
+      /cancelled on the Trezor/,
+    ],
+    ['something else', /^something else$/],
+    ['   ', /Unknown error during Trezor signing/],
+    [undefined, /Unknown error during Trezor signing/],
+  ])('%p', (stderr, expected) => {
     expect(mapTrezorError(stderr)).toMatch(expected);
   });
 });
