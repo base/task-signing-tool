@@ -124,13 +124,63 @@ describe('loadProfile', () => {
     expect(call).toThrow(expect.objectContaining({ kind: 'outside-root' }));
   });
 
-  it('loads a Validation profile symlinked to a file inside the root', async () => {
+  it('rejects a Validation profile symlinked to a file inside the root', async () => {
     await fs.writeFile(path.join(tempDir, 'shared.json'), JSON.stringify(profile));
     await fs.symlink(
       path.relative(path.dirname(profilePath), path.join(tempDir, 'shared.json')),
       profilePath
     );
-    expect(createTaskCatalog(tempDir).loadProfile('task', 'mainnet', 'signer')).toEqual(profile);
+    const call = () => createTaskCatalog(tempDir).loadProfile('task', 'mainnet', 'signer');
+    expect(call).toThrow(TaskCatalogError);
+    expect(call).toThrow(expect.objectContaining({ kind: 'outside-root' }));
+  });
+
+  it.each([
+    'active/evm/tasks/task/config',
+    'active/evm/tasks/task/config/mainnet',
+    'active/evm/tasks/task/config/mainnet/validations',
+  ])('rejects an internal symlink at %s when loading a Validation profile', async relativePath => {
+    const root = path.join(tempDir, 'root');
+    const shared = path.join(root, 'shared');
+    const link = path.join(root, relativePath);
+    const tail = path.relative(
+      relativePath,
+      'active/evm/tasks/task/config/mainnet/validations/signer.json'
+    );
+    const targetFile = path.join(shared, tail);
+    await fs.mkdir(path.dirname(targetFile), { recursive: true });
+    await fs.writeFile(targetFile, JSON.stringify(profile));
+    await fs.mkdir(path.dirname(link), { recursive: true });
+    await fs.symlink(shared, link);
+
+    const call = () => createTaskCatalog(root).loadProfile('task', 'mainnet', 'signer');
+    expect(call).toThrow(TaskCatalogError);
+    expect(call).toThrow(expect.objectContaining({ kind: 'outside-root' }));
+  });
+
+  it('rejects a looping symlink as outside-root instead of throwing ELOOP', async () => {
+    const root = path.join(tempDir, 'root');
+    const loopPath = path.join(root, 'active/evm/tasks/task/config');
+    await fs.mkdir(path.dirname(loopPath), { recursive: true });
+    await fs.symlink(loopPath, loopPath);
+
+    const call = () => createTaskCatalog(root).loadProfile('task', 'mainnet', 'signer');
+    expect(call).toThrow(TaskCatalogError);
+    expect(call).toThrow(expect.objectContaining({ kind: 'outside-root' }));
+  });
+
+  it('loads a regular Validation profile through a symlinked catalog root', async () => {
+    const root = path.join(tempDir, 'root');
+    const alias = path.join(tempDir, 'alias');
+    const regularProfile = path.join(
+      root,
+      'active/evm/tasks/task/config/mainnet/validations/signer.json'
+    );
+    await fs.mkdir(path.dirname(regularProfile), { recursive: true });
+    await fs.writeFile(regularProfile, JSON.stringify(profile));
+    await fs.symlink(root, alias);
+
+    expect(createTaskCatalog(alias).loadProfile('task', 'mainnet', 'signer')).toEqual(profile);
   });
 
   it('loads the parsed Validation profile from the Task layout', async () => {
@@ -169,20 +219,47 @@ describe('taskDirs', () => {
     );
   });
 
-  it('allows internal symlinks and returns lexical paths through a symlinked root', async () => {
+  it('returns lexical paths through a symlinked catalog root', async () => {
     const root = path.join(tempDir, 'root');
     const alias = path.join(tempDir, 'alias');
     const taskDir = path.join(root, 'active', 'evm', 'tasks', 'task');
-    await fs.mkdir(path.dirname(taskDir), { recursive: true });
-    await fs.mkdir(path.join(root, 'shared'));
+    await fs.mkdir(taskDir, { recursive: true });
     await fs.symlink(root, alias);
-    await fs.symlink(path.join(root, 'shared'), taskDir);
     expect(createTaskCatalog(alias).taskDirs('task', 'mainnet')).toEqual({
       evmDir: `${alias}/active/evm`,
       taskDir: `${alias}/active/evm/tasks/task`,
       signaturesDir: `${alias}/active/evm/tasks/task/signatures/mainnet`,
       taskOriginDir: `${alias}/active/evm/tasks/task/config/mainnet`,
     });
+  });
+
+  it.each([
+    'active/evm',
+    'active/evm/tasks/task',
+    'active/evm/tasks/task/signatures',
+    'active/evm/tasks/task/signatures/mainnet',
+    'active/evm/tasks/task/config',
+    'active/evm/tasks/task/config/mainnet',
+  ])('rejects an internal symlink inside the catalog root at %s', async relativePath => {
+    const root = path.join(tempDir, 'root');
+    const shared = path.join(root, 'shared');
+    const link = path.join(root, relativePath);
+    await fs.mkdir(shared, { recursive: true });
+    await fs.mkdir(path.dirname(link), { recursive: true });
+    await fs.symlink(shared, link);
+    const call = () => createTaskCatalog(root).taskDirs('task', 'mainnet');
+    expect(call).toThrow(TaskCatalogError);
+    expect(call).toThrow(expect.objectContaining({ kind: 'outside-root' }));
+  });
+
+  it('rejects a looping symlink in taskDirs as outside-root', async () => {
+    const root = path.join(tempDir, 'root');
+    const loopLink = path.join(root, 'active', 'evm', 'tasks', 'task');
+    await fs.mkdir(path.dirname(loopLink), { recursive: true });
+    await fs.symlink(loopLink, loopLink);
+    const call = () => createTaskCatalog(root).taskDirs('task', 'mainnet');
+    expect(call).toThrow(TaskCatalogError);
+    expect(call).toThrow(expect.objectContaining({ kind: 'outside-root' }));
   });
 
   it.each([
@@ -228,7 +305,7 @@ describe('taskDirs', () => {
 });
 
 describe('listProfiles', () => {
-  it('lists an in-root symlinked Validation profile alongside a regular file', async () => {
+  it('omits an in-root symlinked Validation profile', async () => {
     const validations = path.join(tempDir, 'active/evm/tasks/task/config/mainnet/validations');
     await fs.mkdir(validations, { recursive: true });
     await fs.writeFile(path.join(validations, 'regular.json'), '{}');
@@ -238,33 +315,28 @@ describe('listProfiles', () => {
 
     expect(createTaskCatalog(tempDir).listProfiles('task', 'mainnet')).toEqual([
       { name: 'regular', displayName: 'Regular' },
-      { name: 'signer', displayName: 'Signer' },
     ]);
   });
 
-  it.each(['escaping', 'broken', 'directory'])(
+  it.each(['in-root', 'escaping', 'broken', 'directory'])(
     'omits %s profile symlinks without dropping other profiles',
     async kind => {
       const root = path.join(tempDir, 'root');
       const validations = path.join(root, 'active/evm/tasks/task/config/mainnet/validations');
       await fs.mkdir(validations, { recursive: true });
       await fs.writeFile(path.join(validations, 'regular.json'), '{}');
-      const shared = path.join(root, 'shared.json');
-      await fs.writeFile(shared, '{}');
-      await fs.symlink(path.relative(validations, shared), path.join(validations, 'signer.json'));
 
       const target =
         kind === 'escaping' ? path.join(tempDir, 'outside.json') : path.join(root, kind);
       if (kind === 'directory') {
         await fs.mkdir(target);
-      } else if (kind === 'escaping') {
+      } else if (kind === 'escaping' || kind === 'in-root') {
         await fs.writeFile(target, '{}');
       }
       await fs.symlink(target, path.join(validations, 'bad-profile.json'));
 
       expect(createTaskCatalog(root).listProfiles('task', 'mainnet')).toEqual([
         { name: 'regular', displayName: 'Regular' },
-        { name: 'signer', displayName: 'Signer' },
       ]);
     }
   );

@@ -4,10 +4,14 @@ import os from 'os';
 import fs from 'fs/promises';
 import crypto from 'crypto';
 import * as tar from 'tar';
+import { execFileSync } from 'child_process';
 import { jest, describe, it, expect, beforeEach, afterEach } from '@jest/globals';
 import {
+  buildDeterministicTarballBuffer,
   createDeterministicTarball,
   buildAndValidateSignature,
+  verifyTarballSignature,
+  verifyTaskOrigin,
 } from '../src/lib/task-origin-validate';
 import type { TaskOriginVerifyOptions } from '../src/lib/task-origin-validate';
 
@@ -49,6 +53,16 @@ async function listTarEntries(tarballPath: string): Promise<string[]> {
   return entries;
 }
 
+async function listTaskOriginTempDirs(): Promise<string[]> {
+  const entries = await fs.readdir(os.tmpdir());
+  return entries.filter(name => name.startsWith('task-origin-')).sort();
+}
+
+async function listCwdTarFiles(): Promise<string[]> {
+  const entries = await fs.readdir(process.cwd());
+  return entries.filter(name => name.endsWith('.tar')).sort();
+}
+
 describe('createDeterministicTarball', () => {
   let tempDir: string;
   let createdTarballs: string[] = [];
@@ -63,10 +77,11 @@ describe('createDeterministicTarball', () => {
     await fs.rm(tempDir, { recursive: true, force: true });
 
     for (const tarball of createdTarballs) {
-      try {
-        await fs.unlink(tarball);
-      } catch {
-        // Ignore errors if file doesn't exist
+      const parent = path.dirname(tarball);
+      if (path.basename(parent).startsWith('task-origin-')) {
+        await fs.rm(parent, { recursive: true, force: true });
+      } else {
+        await fs.rm(tarball, { force: true });
       }
     }
 
@@ -95,9 +110,6 @@ describe('createDeterministicTarball', () => {
     const tarball1 = await createDeterministicTarball(tempDir);
     createdTarballs.push(tarball1);
     const hash1 = await computeFileHash(tarball1);
-
-    await fs.unlink(tarball1);
-    createdTarballs = createdTarballs.filter(t => t !== tarball1);
 
     const tarball2 = await createDeterministicTarball(tempDir);
     createdTarballs.push(tarball2);
@@ -139,6 +151,139 @@ describe('createDeterministicTarball', () => {
     expect(entries).toContain('level1/level2/l2.txt');
     expect(entries).toContain('level1/level2/level3/l3.txt');
   });
+
+  it('writes the tarball into a unique temp directory under os.tmpdir() and never into cwd', async () => {
+    const cwdTarsBefore = await listCwdTarFiles();
+    await fs.writeFile(path.join(tempDir, 'test.txt'), 'test content');
+
+    const tarballPath = await createDeterministicTarball(tempDir);
+    createdTarballs.push(tarballPath);
+
+    const realTmpDir = await fs.realpath(os.tmpdir());
+    const realTarballDir = await fs.realpath(path.dirname(tarballPath));
+    expect(realTarballDir.startsWith(realTmpDir + path.sep)).toBe(true);
+    expect(path.basename(realTarballDir).startsWith('task-origin-')).toBe(true);
+    expect(await listCwdTarFiles()).toEqual(cwdTarsBefore);
+  });
+
+  it('fails closed when the task folder contains a symlink to an in-folder file', async () => {
+    const tempDirsBefore = await listTaskOriginTempDirs();
+    const cwdTarsBefore = await listCwdTarFiles();
+    const target = path.join(tempDir, 'real.txt');
+    await fs.writeFile(target, 'real content');
+    await fs.symlink(target, path.join(tempDir, 'link.txt'));
+
+    await expect(createDeterministicTarball(tempDir)).rejects.toThrow(/Symbolic links.*link\.txt/i);
+    expect(await listTaskOriginTempDirs()).toEqual(tempDirsBefore);
+    expect(await listCwdTarFiles()).toEqual(cwdTarsBefore);
+  });
+
+  it('fails closed when the task folder contains a nested symlink to an external file', async () => {
+    const externalDir = await fs.mkdtemp(path.join(os.tmpdir(), 'tarball-ext-'));
+    try {
+      const outsideFile = path.join(externalDir, 'evil.json');
+      await fs.writeFile(outsideFile, '{}');
+      await fs.mkdir(path.join(tempDir, 'validations'), { recursive: true });
+      await fs.symlink(outsideFile, path.join(tempDir, 'validations', 'signer.json'));
+
+      await expect(createDeterministicTarball(tempDir)).rejects.toThrow(
+        /Symbolic links.*validations[\\/]signer\.json/i
+      );
+    } finally {
+      await fs.rm(externalDir, { recursive: true, force: true });
+    }
+  });
+
+  it('fails closed when the task folder contains a directory symlink or broken symlink', async () => {
+    await fs.mkdir(path.join(tempDir, 'sub'));
+    await fs.symlink(path.join(tempDir, 'sub'), path.join(tempDir, 'sub-link'));
+
+    await expect(createDeterministicTarball(tempDir)).rejects.toThrow(/Symbolic links.*sub-link/i);
+
+    await fs.unlink(path.join(tempDir, 'sub-link'));
+    await fs.symlink(path.join(tempDir, 'does-not-exist'), path.join(tempDir, 'dangling'));
+
+    await expect(createDeterministicTarball(tempDir)).rejects.toThrow(/Symbolic links.*dangling/i);
+  });
+
+  it('fails closed when the task folder itself is a symlink', async () => {
+    const linkDir = path.join(os.tmpdir(), `tarball-dir-link-${Date.now()}`);
+    await fs.symlink(tempDir, linkDir);
+    try {
+      await expect(createDeterministicTarball(linkDir)).rejects.toThrow(/Symbolic links/i);
+    } finally {
+      await fs.rm(linkDir, { force: true });
+    }
+  });
+
+  it('fails closed on intermediate broken or looping symlinks under allowedDir', async () => {
+    const brokenLink = path.join(tempDir, 'broken');
+    const loopLink = path.join(tempDir, 'loop');
+    await fs.symlink(path.join(tempDir, 'missing'), brokenLink);
+    await fs.symlink(loopLink, loopLink);
+
+    await expect(
+      createDeterministicTarball(path.join(brokenLink, 'chain1'), tempDir)
+    ).rejects.toThrow(/Symbolic links/i);
+    await expect(
+      createDeterministicTarball(path.join(loopLink, 'chain1'), tempDir)
+    ).rejects.toThrow(/Symbolic links/i);
+  });
+
+  if (process.platform !== 'win32') {
+    it('fails closed on non-regular non-directory entries such as a FIFO', async () => {
+      const fifoPath = path.join(tempDir, 'pipe.fifo');
+      execFileSync('mkfifo', [fifoPath]);
+
+      await expect(createDeterministicTarball(tempDir)).rejects.toThrow(
+        /Unsupported file entry.*pipe\.fifo/i
+      );
+    });
+  }
+});
+
+describe('buildDeterministicTarballBuffer', () => {
+  let tempDir: string;
+
+  beforeEach(async () => {
+    tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'tarball-buf-test-'));
+    jest.spyOn(console, 'warn').mockImplementation(() => {});
+  });
+
+  afterEach(async () => {
+    await fs.rm(tempDir, { recursive: true, force: true });
+    jest.restoreAllMocks();
+  });
+
+  it('streams deterministic tar bytes in memory without creating temp directories or cwd tarballs', async () => {
+    const tempDirsBefore = await listTaskOriginTempDirs();
+    const cwdTarsBefore = await listCwdTarFiles();
+    const mkdtempSpy = jest.spyOn(fs, 'mkdtemp');
+    await fs.writeFile(path.join(tempDir, 'a.txt'), 'alpha');
+    await fs.writeFile(path.join(tempDir, 'b.txt'), 'beta');
+
+    const buffer1 = await buildDeterministicTarballBuffer(tempDir);
+    const buffer2 = await buildDeterministicTarballBuffer(tempDir);
+
+    expect(buffer1.length).toBeGreaterThan(0);
+    expect(buffer1).toEqual(buffer2);
+    expect(mkdtempSpy).not.toHaveBeenCalled();
+    expect(await listTaskOriginTempDirs()).toEqual(tempDirsBefore);
+    expect(await listCwdTarFiles()).toEqual(cwdTarsBefore);
+  });
+
+  it('leaves no temp directories or cwd tarballs on failure', async () => {
+    const tempDirsBefore = await listTaskOriginTempDirs();
+    const cwdTarsBefore = await listCwdTarFiles();
+    await fs.writeFile(path.join(tempDir, 'a.txt'), 'alpha');
+    await fs.symlink(path.join(tempDir, 'a.txt'), path.join(tempDir, 'link.txt'));
+
+    await expect(buildDeterministicTarballBuffer(tempDir)).rejects.toThrow(
+      /Symbolic links.*link\.txt/i
+    );
+    expect(await listTaskOriginTempDirs()).toEqual(tempDirsBefore);
+    expect(await listCwdTarFiles()).toEqual(cwdTarsBefore);
+  });
 });
 
 describe('buildAndValidateSignature', () => {
@@ -156,11 +301,100 @@ describe('buildAndValidateSignature', () => {
     it('validates a valid signature with matching tarball', async () => {
       await expect(validate()).resolves.not.toThrow();
     });
+
+    it.each([
+      ['taskCreator', 'creator-signature.json', TASK_CREATOR_EMAIL],
+      ['baseFacilitator', 'base-facilitator-signature.json', 'base-facilitators'],
+      ['securityCouncilFacilitator', 'base-sc-facilitator-signature.json', 'base-sc-facilitators'],
+    ] as const)(
+      'verifies %s fixture signature with zero leftover tarballs in cwd or tmpdir',
+      async (role, signatureFileName, commonName) => {
+        const tempDirsBefore = await listTaskOriginTempDirs();
+        const cwdTarsBefore = await listCwdTarFiles();
+
+        await expect(
+          validate({
+            role,
+            signatureFile: path.join(VALID_SIGNATURES_DIR, signatureFileName),
+            commonName,
+          })
+        ).resolves.not.toThrow();
+
+        expect(await listTaskOriginTempDirs()).toEqual(tempDirsBefore);
+        expect(await listCwdTarFiles()).toEqual(cwdTarsBefore);
+      }
+    );
+
+    it('verifies a prebuilt tarball buffer via verifyTarballSignature without touching the task folder', async () => {
+      const tarball = await buildDeterministicTarballBuffer(VALID_TASK_FOLDER);
+      const mkdtempSpy = jest.spyOn(fs, 'mkdtemp');
+
+      await expect(
+        verifyTarballSignature({
+          tarball,
+          signatureFile: path.join(VALID_SIGNATURES_DIR, 'creator-signature.json'),
+          commonName: TASK_CREATOR_EMAIL,
+          role: 'taskCreator',
+        })
+      ).resolves.toBeUndefined();
+      expect(mkdtempSpy).not.toHaveBeenCalled();
+    });
+
+    it('verifies when allowedDir is under an OS ancestor symlink such as os.tmpdir()', async () => {
+      const sandbox = await fs.mkdtemp(path.join(os.tmpdir(), 'task-origin-ancestor-'));
+      try {
+        const taskDir = path.join(sandbox, 'config', 'chain1');
+        const sigDir = path.join(sandbox, 'signatures', 'chain1');
+        await fs.cp(VALID_TASK_FOLDER, taskDir, { recursive: true });
+        await fs.cp(VALID_SIGNATURES_DIR, sigDir, { recursive: true });
+
+        await expect(
+          verifyTaskOrigin({
+            taskFolderPath: taskDir,
+            signatureFile: path.join(sigDir, 'creator-signature.json'),
+            commonName: TASK_CREATOR_EMAIL,
+            role: 'taskCreator',
+            allowedDir: sandbox,
+          })
+        ).resolves.toBeUndefined();
+      } finally {
+        await fs.rm(sandbox, { recursive: true, force: true });
+      }
+    });
+
+    it('rejects a symlinked signature file and non-regular signature paths', async () => {
+      const sandbox = await fs.mkdtemp(path.join(os.tmpdir(), 'task-origin-sig-link-'));
+      try {
+        const sigLink = path.join(sandbox, 'creator-signature.json');
+        await fs.symlink(path.join(VALID_SIGNATURES_DIR, 'creator-signature.json'), sigLink);
+        const sigDir = path.join(sandbox, 'sig-dir');
+        await fs.mkdir(sigDir);
+
+        await expect(validate({ signatureFile: sigLink })).rejects.toThrow(
+          /Symbolic links are not allowed for signature file/i
+        );
+        await expect(validate({ signatureFile: sigDir })).rejects.toThrow(
+          /Signature path exists but is not a file/i
+        );
+      } finally {
+        await fs.rm(sandbox, { recursive: true, force: true });
+      }
+    });
   });
 
   describe('tarball mismatch', () => {
     it('fails validation when signature does not match tarball content', async () => {
       await expect(validate({ taskFolderPath: MODIFIED_TASK_FOLDER })).rejects.toThrow();
+    });
+
+    it('leaves zero leftover tarballs in cwd or tmpdir when validation fails', async () => {
+      const tempDirsBefore = await listTaskOriginTempDirs();
+      const cwdTarsBefore = await listCwdTarFiles();
+
+      await expect(validate({ taskFolderPath: MODIFIED_TASK_FOLDER })).rejects.toThrow();
+
+      expect(await listTaskOriginTempDirs()).toEqual(tempDirsBefore);
+      expect(await listCwdTarFiles()).toEqual(cwdTarsBefore);
     });
   });
 

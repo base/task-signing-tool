@@ -1,4 +1,5 @@
 import * as tar from 'tar';
+import os from 'os';
 import path from 'path';
 import fs from 'fs/promises';
 import { X509Certificate } from 'crypto';
@@ -6,10 +7,22 @@ import { Verifier, toTrustMaterial, toSignedEntity } from '@sigstore/verify';
 import { bundleFromJSON } from '@sigstore/bundle';
 import trustedRoot from './config/trusted-root.json';
 import type { TaskOriginRole } from './types';
-import { assertWithinDir } from './path-validation';
+import {
+  assertNoSymlinksWithinDir,
+  assertRealPathWithinDir,
+  assertWithinDir,
+} from './path-validation';
 
 export type TaskOriginVerifyOptions = {
   taskFolderPath: string;
+  signatureFile: string;
+  commonName: string;
+  role: TaskOriginRole;
+  allowedDir?: string;
+};
+
+export type TarballSignatureVerifyOptions = {
+  tarball: Buffer;
   signatureFile: string;
   commonName: string;
   role: TaskOriginRole;
@@ -21,54 +34,132 @@ export function getURIPrefix(role: TaskOriginRole): string {
   return role === 'taskCreator' ? 'user:///' : 'ldap:///';
 }
 
+async function validateTaskFolderPath(
+  taskFolderPath: string,
+  allowedDir?: string
+): Promise<{ resolvedTaskFolderPath: string; resolvedAllowedDir?: string }> {
+  const normalizedTaskFolderPath = allowedDir
+    ? await assertNoSymlinksWithinDir(taskFolderPath, allowedDir)
+    : path.resolve(taskFolderPath);
+
+  let taskFolderStat;
+  try {
+    taskFolderStat = await fs.lstat(normalizedTaskFolderPath);
+  } catch (error) {
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
+      throw new Error(`Task folder path does not exist: ${taskFolderPath}`);
+    }
+    throw error;
+  }
+
+  if (taskFolderStat.isSymbolicLink()) {
+    throw new Error(`Symbolic links are not allowed as task folder: ${taskFolderPath}`);
+  }
+  if (!taskFolderStat.isDirectory()) {
+    throw new Error(`Task folder path exists but is not a directory: ${taskFolderPath}`);
+  }
+
+  if (allowedDir) {
+    const resolvedAllowedDir = await fs.realpath(allowedDir);
+    const resolvedTaskFolderPath = assertWithinDir(
+      await fs.realpath(normalizedTaskFolderPath),
+      resolvedAllowedDir
+    );
+    return { resolvedTaskFolderPath, resolvedAllowedDir };
+  }
+
+  return { resolvedTaskFolderPath: normalizedTaskFolderPath };
+}
+
+async function validateSignatureFilePath(
+  signatureFile: string,
+  allowedDir?: string
+): Promise<string> {
+  const normalizedSignatureFile = allowedDir
+    ? await assertNoSymlinksWithinDir(signatureFile, allowedDir)
+    : path.resolve(signatureFile);
+
+  let sigStats;
+  try {
+    sigStats = await fs.lstat(normalizedSignatureFile);
+  } catch (error) {
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
+      throw new Error(`Signature file does not exist: ${signatureFile}`);
+    }
+    throw error;
+  }
+
+  if (sigStats.isSymbolicLink()) {
+    throw new Error(`Symbolic links are not allowed for signature file: ${signatureFile}`);
+  }
+  if (!sigStats.isFile()) {
+    throw new Error(`Signature path exists but is not a file: ${signatureFile}`);
+  }
+
+  if (allowedDir) {
+    await assertRealPathWithinDir(normalizedSignatureFile, allowedDir);
+  }
+
+  return normalizedSignatureFile;
+}
+
 async function getAllFilesRecursively(
   dir: string,
   baseDir: string = dir,
-  allowedDir?: string
+  resolvedAllowedDir?: string
 ): Promise<string[]> {
-  // If an allowed directory is specified, resolve symlinks and validate the real path
-  let currentDir = dir;
-  if (allowedDir) {
-    currentDir = await fs.realpath(dir);
-    assertWithinDir(currentDir, allowedDir);
+  if (resolvedAllowedDir) {
+    assertWithinDir(dir, resolvedAllowedDir);
   }
 
-  const entries = await fs.readdir(currentDir, { withFileTypes: true });
+  const entries = await fs.readdir(dir, { withFileTypes: true });
   const files: string[] = [];
 
   for (const entry of entries) {
-    const fullPath = path.join(currentDir, entry.name);
+    const fullPath = path.join(dir, entry.name);
+    const relativePath = path.relative(baseDir, fullPath);
+    if (entry.isSymbolicLink()) {
+      throw new Error(`Symbolic links are not allowed in task folder: ${relativePath}`);
+    }
     if (entry.isDirectory()) {
-      files.push(...(await getAllFilesRecursively(fullPath, baseDir, allowedDir)));
+      files.push(...(await getAllFilesRecursively(fullPath, baseDir, resolvedAllowedDir)));
     } else if (entry.isFile()) {
-      files.push(path.relative(baseDir, fullPath));
+      files.push(relativePath);
+    } else {
+      // Handle filesystems where readdir returns DT_UNKNOWN, or reject non-regular entries.
+      const stat = await fs.lstat(fullPath);
+      if (stat.isSymbolicLink()) {
+        throw new Error(`Symbolic links are not allowed in task folder: ${relativePath}`);
+      }
+      if (stat.isDirectory()) {
+        files.push(...(await getAllFilesRecursively(fullPath, baseDir, resolvedAllowedDir)));
+      } else if (stat.isFile()) {
+        files.push(relativePath);
+      } else {
+        throw new Error(`Unsupported file entry in task folder: ${relativePath}`);
+      }
     }
   }
 
   return files;
 }
 
-export async function createDeterministicTarball(
+export async function buildDeterministicTarballBuffer(
   taskFolderPath: string,
   allowedDir?: string
-): Promise<string> {
-  // If an allowed directory is specified, resolve symlinks and validate the real path
-  let resolvedTaskFolderPath = taskFolderPath;
-  if (allowedDir) {
-    resolvedTaskFolderPath = await fs.realpath(taskFolderPath);
-    assertWithinDir(resolvedTaskFolderPath, allowedDir);
-  }
-
-  const folderName = path.basename(resolvedTaskFolderPath);
-  const tarballPath = path.resolve(process.cwd(), `${folderName}.tar`);
+): Promise<Buffer> {
+  const { resolvedTaskFolderPath, resolvedAllowedDir } = await validateTaskFolderPath(
+    taskFolderPath,
+    allowedDir
+  );
 
   // Check if lib/ folder exists for reproducibility
   const libPath = path.join(resolvedTaskFolderPath, 'lib');
-  if (allowedDir) {
-    assertWithinDir(libPath, allowedDir);
+  if (resolvedAllowedDir) {
+    assertWithinDir(libPath, resolvedAllowedDir);
   }
   try {
-    const libStats = await fs.stat(libPath);
+    const libStats = await fs.lstat(libPath);
     if (!libStats.isDirectory()) {
       console.warn(
         '⚠️  Warning: lib/ exists but is not a directory. This may affect tarball reproducibility.'
@@ -86,13 +177,13 @@ export async function createDeterministicTarball(
   const files = await getAllFilesRecursively(
     resolvedTaskFolderPath,
     resolvedTaskFolderPath,
-    allowedDir
+    resolvedAllowedDir
   );
   const sortedFiles = files.sort();
 
-  await tar.create(
+  const chunks: Uint8Array[] = [];
+  const stream = tar.create(
     {
-      file: tarballPath,
       portable: true,
       mtime: new Date(0),
       strict: true,
@@ -100,29 +191,40 @@ export async function createDeterministicTarball(
     },
     sortedFiles
   );
-
-  return tarballPath;
+  for await (const chunk of stream) {
+    chunks.push(new Uint8Array(typeof chunk === 'string' ? Buffer.from(chunk) : chunk));
+  }
+  return Buffer.concat(chunks);
 }
 
-export async function buildAndValidateSignature(options: TaskOriginVerifyOptions): Promise<void> {
-  const { taskFolderPath, signatureFile, commonName, role, allowedDir } = options;
-  console.log(`  Task folder: ${taskFolderPath}`);
-
-  // Validate paths are within the allowed directory if specified
-  if (allowedDir) {
-    assertWithinDir(taskFolderPath, allowedDir);
-    assertWithinDir(signatureFile, allowedDir);
+export async function createDeterministicTarball(
+  taskFolderPath: string,
+  allowedDir?: string
+): Promise<string> {
+  const buffer = await buildDeterministicTarballBuffer(taskFolderPath, allowedDir);
+  const folderName = path.basename(path.resolve(taskFolderPath)) || 'task';
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'task-origin-'));
+  const tarballPath = path.join(tempDir, `${folderName}.tar`);
+  try {
+    await fs.writeFile(tarballPath, new Uint8Array(buffer));
+    return tarballPath;
+  } catch (error) {
+    await fs.rm(tempDir, { recursive: true, force: true });
+    throw error;
   }
+}
 
+async function validateNormalizedSignatureWithTarball(
+  normalizedSignatureFile: string,
+  displaySignatureFile: string,
+  tarball: Buffer,
+  commonName: string,
+  role: TaskOriginRole
+): Promise<void> {
   // Extract the bundle containing both the signature and certificate chain
-  console.log(`  Signature: ${signatureFile}`);
-  const bundleSigJSON = JSON.parse(await fs.readFile(signatureFile, 'utf8'));
+  console.log(`  Signature: ${displaySignatureFile}`);
+  const bundleSigJSON = JSON.parse(await fs.readFile(normalizedSignatureFile, 'utf8'));
   const bundleSig = bundleFromJSON(bundleSigJSON);
-
-  // Regenerate the tarball from the provided task folder
-  const tarballPath = await createDeterministicTarball(taskFolderPath, allowedDir);
-  const tarball = await fs.readFile(tarballPath); // Read as binary Buffer
-
   // Extract the deployment-specific intermediate CA from bundle
   // Bundle structure: [0]=leaf, [1]=runtime intermediate, [2]=static intermediate, [3]=root
   // Trusted root has: [static intermediate, root]
@@ -256,47 +358,57 @@ export async function buildAndValidateSignature(options: TaskOriginVerifyOptions
   console.log('✅ Verification successful!');
 }
 
+export async function verifyTarballSignature(
+  options: TarballSignatureVerifyOptions
+): Promise<void> {
+  const { tarball, signatureFile, commonName, role, allowedDir } = options;
+  if (!signatureFile || !commonName || !role) {
+    throw new Error('Signature file, commonName, and role are required');
+  }
+  const normalizedSignatureFile = await validateSignatureFilePath(signatureFile, allowedDir);
+  await validateNormalizedSignatureWithTarball(
+    normalizedSignatureFile,
+    signatureFile,
+    tarball,
+    commonName,
+    role
+  );
+}
+
+export async function buildAndValidateSignature(options: TaskOriginVerifyOptions): Promise<void> {
+  const { taskFolderPath, signatureFile, commonName, role, allowedDir } = options;
+  console.log(`  Task folder: ${taskFolderPath}`);
+
+  const normalizedSignatureFile = await validateSignatureFilePath(signatureFile, allowedDir);
+  const tarball = await buildDeterministicTarballBuffer(taskFolderPath, allowedDir);
+  await validateNormalizedSignatureWithTarball(
+    normalizedSignatureFile,
+    signatureFile,
+    tarball,
+    commonName,
+    role
+  );
+}
+
 export async function verifyTaskOrigin(options: TaskOriginVerifyOptions): Promise<void> {
-  // Make sure that the task folder path and signature file exist
   const { taskFolderPath, signatureFile, commonName, role, allowedDir } = options;
   if (!taskFolderPath || !signatureFile || !commonName || !role) {
     throw new Error('Task folder path, signature file, commonName, and role are required');
   }
 
-  // Validate paths are within the allowed directory if specified
-  if (allowedDir) {
-    assertWithinDir(taskFolderPath, allowedDir);
-    assertWithinDir(signatureFile, allowedDir);
-  }
-
-  // Make sure that the task folder path and signature file exist
-  try {
-    const taskStats = await fs.stat(taskFolderPath);
-    if (!taskStats.isDirectory()) {
-      throw new Error(`Task folder path exists but is not a directory: ${taskFolderPath}`);
-    }
-  } catch (error) {
-    if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
-      throw new Error(`Task folder path does not exist: ${taskFolderPath}`);
-    }
-    throw error;
-  }
+  await validateTaskFolderPath(taskFolderPath, allowedDir);
+  const normalizedSignatureFile = await validateSignatureFilePath(signatureFile, allowedDir);
 
   try {
-    const sigStats = await fs.stat(signatureFile);
-    if (!sigStats.isFile()) {
-      throw new Error(`Signature path exists but is not a file: ${signatureFile}`);
-    }
-  } catch (error) {
-    if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
-      throw new Error(`Signature file does not exist: ${signatureFile}`);
-    }
-    throw error;
-  }
-
-  // Build and validate the signature
-  try {
-    await buildAndValidateSignature(options);
+    console.log(`  Task folder: ${taskFolderPath}`);
+    const tarball = await buildDeterministicTarballBuffer(taskFolderPath, allowedDir);
+    await validateNormalizedSignatureWithTarball(
+      normalizedSignatureFile,
+      signatureFile,
+      tarball,
+      commonName,
+      role
+    );
   } catch (error) {
     console.error('❌ Verification failed:', error);
     throw error;

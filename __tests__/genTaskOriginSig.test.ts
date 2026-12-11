@@ -18,7 +18,7 @@ import {
   resolveSignatureHash,
   FacilitatorType,
 } from '../scripts/genTaskOriginSig';
-import { createDeterministicTarball } from '../src/lib/task-origin-validate';
+import { buildDeterministicTarballBuffer } from '../src/lib/task-origin-validate';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FIXTURES_DIR = path.resolve(__dirname, 'fixtures');
@@ -152,9 +152,19 @@ describe('verifyAllSignatures', () => {
   registerVerificationHooks();
 
   it('validates successfully when all 3 signatures are valid', async () => {
+    const tmpBefore = (await fsp.readdir(os.tmpdir())).filter(name =>
+      name.startsWith('task-origin-')
+    );
+    const cwdBefore = (await fsp.readdir(process.cwd())).filter(name => name.endsWith('.tar'));
     await verifyAllSignatures(VALID_TASK_FOLDER, VALID_SIGNATURES_DIR, TASK_CREATOR_EMAIL);
 
     expect(process.exitCode).toBeUndefined();
+    expect(
+      (await fsp.readdir(os.tmpdir())).filter(name => name.startsWith('task-origin-'))
+    ).toEqual(tmpBefore);
+    expect((await fsp.readdir(process.cwd())).filter(name => name.endsWith('.tar'))).toEqual(
+      cwdBefore
+    );
   });
 
   it('fails validation when one or more signatures are missing', async () => {
@@ -193,6 +203,10 @@ describe('signTaskWithCert', () => {
   });
 
   it('generate sigstore v0.2 bundle', async () => {
+    const tmpBefore = (await fsp.readdir(os.tmpdir())).filter(name =>
+      name.startsWith('task-origin-')
+    );
+    const cwdBefore = (await fsp.readdir(process.cwd())).filter(name => name.endsWith('.tar'));
     const { keyPath, certPath } = generateSelfSignedCertificate(
       directory,
       'user:///test@example.com'
@@ -220,10 +234,15 @@ describe('signTaskWithCert', () => {
     expect(bundle.messageSignature.messageDigest.algorithm).toBe('SHA2_256'); // RSA key -> SHA-256
     expect(bundle.verificationMaterial.x509CertificateChain.certificates[0].rawBytes).toBeTruthy();
 
-    const tarballPath = await createDeterministicTarball(taskFolder);
-    const tarball = await fsp.readFile(tarballPath);
+    const tarball = await buildDeterministicTarballBuffer(taskFolder);
     const expectedDigest = createHash('sha256').update(new Uint8Array(tarball)).digest('base64');
     expect(bundle.messageSignature.messageDigest.digest).toBe(expectedDigest);
+    expect(
+      (await fsp.readdir(os.tmpdir())).filter(name => name.startsWith('task-origin-'))
+    ).toEqual(tmpBefore);
+    expect((await fsp.readdir(process.cwd())).filter(name => name.endsWith('.tar'))).toEqual(
+      cwdBefore
+    );
   });
 });
 
