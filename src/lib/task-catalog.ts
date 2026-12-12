@@ -166,6 +166,16 @@ export function createTaskCatalog(root: string) {
       const { taskOriginDir } = taskDirs(root, taskId, network);
       const profilePath = path.join(taskOriginDir, 'validations', `${name}.json`);
       assertContainedPath(root, profilePath);
+      const stat = fs.lstatSync(profilePath, { throwIfNoEntry: false });
+      if (!stat) {
+        throw new TaskCatalogError('not-found', `Validation profile not found: ${profilePath}`);
+      }
+      if (!stat.isFile()) {
+        throw new TaskCatalogError(
+          'invalid-profile',
+          `Validation profile is not a regular file: ${profilePath}`
+        );
+      }
       let content: string;
       try {
         content = fs.readFileSync(profilePath, 'utf-8');

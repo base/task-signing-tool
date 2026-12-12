@@ -1,3 +1,4 @@
+import { execFileSync } from 'child_process';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
@@ -80,9 +81,11 @@ describe('loadProfile', () => {
   });
 
   it('rethrows non-ENOENT profile read errors without wrapping them in TaskCatalogError', async () => {
-    await fs.mkdir(profilePath);
+    const validationsPath = path.dirname(profilePath);
+    await fs.rm(validationsPath, { recursive: true, force: true });
+    await fs.writeFile(validationsPath, 'not-a-directory');
     const call = () => createTaskCatalog(tempDir).loadProfile('task', 'mainnet', 'signer');
-    expect(call).toThrow(expect.objectContaining({ code: 'EISDIR' }));
+    expect(call).toThrow(expect.objectContaining({ code: 'ENOTDIR' }));
     expect(call).not.toThrow(TaskCatalogError);
   });
 
@@ -187,6 +190,21 @@ describe('loadProfile', () => {
     await fs.writeFile(profilePath, JSON.stringify({ ...profile, ignored: true }));
     const catalog = createTaskCatalog(tempDir);
     expect(catalog.loadProfile('task', 'mainnet', 'signer')).toEqual(profile);
+  });
+
+  it('rejects a directory named as a Validation profile with invalid-profile', async () => {
+    await fs.mkdir(profilePath);
+    const call = () => createTaskCatalog(tempDir).loadProfile('task', 'mainnet', 'signer');
+    expect(call).toThrow(TaskCatalogError);
+    expect(call).toThrow(expect.objectContaining({ kind: 'invalid-profile' }));
+  });
+
+  it('rejects a FIFO named as a Validation profile without blocking', () => {
+    if (process.platform === 'win32') return;
+    execFileSync('mkfifo', [profilePath]);
+    const call = () => createTaskCatalog(tempDir).loadProfile('task', 'mainnet', 'signer');
+    expect(call).toThrow(TaskCatalogError);
+    expect(call).toThrow(expect.objectContaining({ kind: 'invalid-profile' }));
   });
 });
 

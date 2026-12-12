@@ -97,7 +97,7 @@ async function validateSignatureFilePath(
   }
 
   if (allowedDir) {
-    await assertRealPathWithinDir(normalizedSignatureFile, allowedDir);
+    return assertRealPathWithinDir(normalizedSignatureFile, allowedDir);
   }
 
   return normalizedSignatureFile;
@@ -144,15 +144,10 @@ async function getAllFilesRecursively(
   return files;
 }
 
-export async function buildDeterministicTarballBuffer(
-  taskFolderPath: string,
-  allowedDir?: string
+async function packValidatedTaskFolder(
+  resolvedTaskFolderPath: string,
+  resolvedAllowedDir?: string
 ): Promise<Buffer> {
-  const { resolvedTaskFolderPath, resolvedAllowedDir } = await validateTaskFolderPath(
-    taskFolderPath,
-    allowedDir
-  );
-
   // Check if lib/ folder exists for reproducibility
   const libPath = path.join(resolvedTaskFolderPath, 'lib');
   if (resolvedAllowedDir) {
@@ -192,9 +187,21 @@ export async function buildDeterministicTarballBuffer(
     sortedFiles
   );
   for await (const chunk of stream) {
-    chunks.push(new Uint8Array(typeof chunk === 'string' ? Buffer.from(chunk) : chunk));
+    const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+    chunks.push(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
   }
   return Buffer.concat(chunks);
+}
+
+export async function buildDeterministicTarballBuffer(
+  taskFolderPath: string,
+  allowedDir?: string
+): Promise<Buffer> {
+  const { resolvedTaskFolderPath, resolvedAllowedDir } = await validateTaskFolderPath(
+    taskFolderPath,
+    allowedDir
+  );
+  return packValidatedTaskFolder(resolvedTaskFolderPath, resolvedAllowedDir);
 }
 
 export async function createDeterministicTarball(
@@ -206,7 +213,10 @@ export async function createDeterministicTarball(
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'task-origin-'));
   const tarballPath = path.join(tempDir, `${folderName}.tar`);
   try {
-    await fs.writeFile(tarballPath, new Uint8Array(buffer));
+    await fs.writeFile(
+      tarballPath,
+      new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength)
+    );
     return tarballPath;
   } catch (error) {
     await fs.rm(tempDir, { recursive: true, force: true });
@@ -379,10 +389,14 @@ export async function buildAndValidateSignature(options: TaskOriginVerifyOptions
   const { taskFolderPath, signatureFile, commonName, role, allowedDir } = options;
   console.log(`  Task folder: ${taskFolderPath}`);
 
-  const normalizedSignatureFile = await validateSignatureFilePath(signatureFile, allowedDir);
-  const tarball = await buildDeterministicTarballBuffer(taskFolderPath, allowedDir);
+  const resolvedSignatureFile = await validateSignatureFilePath(signatureFile, allowedDir);
+  const { resolvedTaskFolderPath, resolvedAllowedDir } = await validateTaskFolderPath(
+    taskFolderPath,
+    allowedDir
+  );
+  const tarball = await packValidatedTaskFolder(resolvedTaskFolderPath, resolvedAllowedDir);
   await validateNormalizedSignatureWithTarball(
-    normalizedSignatureFile,
+    resolvedSignatureFile,
     signatureFile,
     tarball,
     commonName,
@@ -396,14 +410,17 @@ export async function verifyTaskOrigin(options: TaskOriginVerifyOptions): Promis
     throw new Error('Task folder path, signature file, commonName, and role are required');
   }
 
-  await validateTaskFolderPath(taskFolderPath, allowedDir);
-  const normalizedSignatureFile = await validateSignatureFilePath(signatureFile, allowedDir);
+  const { resolvedTaskFolderPath, resolvedAllowedDir } = await validateTaskFolderPath(
+    taskFolderPath,
+    allowedDir
+  );
+  const resolvedSignatureFile = await validateSignatureFilePath(signatureFile, allowedDir);
 
   try {
     console.log(`  Task folder: ${taskFolderPath}`);
-    const tarball = await buildDeterministicTarballBuffer(taskFolderPath, allowedDir);
+    const tarball = await packValidatedTaskFolder(resolvedTaskFolderPath, resolvedAllowedDir);
     await validateNormalizedSignatureWithTarball(
-      normalizedSignatureFile,
+      resolvedSignatureFile,
       signatureFile,
       tarball,
       commonName,
