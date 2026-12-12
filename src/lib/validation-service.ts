@@ -5,7 +5,7 @@ import type { SafeTxTypedData } from './safe-typed-data';
 import { parseForgeCommand } from './forge-command';
 import { StateDiffClient } from './state-diff';
 import { createAbortError } from './abort';
-import { verifyTaskOrigin } from './task-origin-validate';
+import { buildDeterministicTarballBuffer, verifyTarballSignature } from './task-origin-validate';
 import {
   BalanceChange,
   ExpectedHashes,
@@ -81,10 +81,10 @@ async function runStateDiffSimulation(
 }
 
 async function validateSigner(
-  taskOriginDir: string,
   signatureDir: string,
   role: TaskOriginRole,
   allowedDir: string,
+  tarball: Buffer,
   commonNameOverride?: string // Only used for taskCreator
 ): Promise<TaskOriginSignerResult> {
   // Get signatureFileName from constants (hardcoded for all roles)
@@ -95,8 +95,8 @@ async function validateSigner(
   const commonName =
     commonNameOverride ?? TASK_ORIGIN_COMMON_NAMES[role as keyof typeof TASK_ORIGIN_COMMON_NAMES];
 
-  await verifyTaskOrigin({
-    taskFolderPath: taskOriginDir,
+  await verifyTarballSignature({
+    tarball,
     signatureFile,
     commonName,
     role,
@@ -112,23 +112,42 @@ async function validateSigner(
 /**
  * Validates task origin signatures. Aggregates all results and returns instead of throwing.
  */
-async function runTaskOriginValidation(
+export async function runTaskOriginValidation(
   taskOriginDir: string,
   signatureDir: string,
   config: TaskOriginValidationConfig,
   allowedDir: string
 ): Promise<TaskOriginValidation> {
-  const results: TaskOriginSignerResult[] = [];
-
-  for (const [role, commonName] of [
+  const roles = [
     ['taskCreator', config.taskCreator.commonName],
     ['baseFacilitator'],
     ['securityCouncilFacilitator'],
-  ] as const) {
+  ] as const;
+
+  let tarball: Buffer;
+  try {
+    tarball = await buildDeterministicTarballBuffer(taskOriginDir, allowedDir);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : 'Unknown error';
+    console.log(`  ✗ Failed to build task tarball: ${message}`);
+    const results: TaskOriginSignerResult[] = roles.map(([role]) => ({
+      role,
+      success: false,
+      error: message,
+    }));
+    console.log(
+      `⚠️ Task origin validation completed with failures: 0/${results.length} signatures verified`
+    );
+    return { enabled: true, results };
+  }
+
+  const results: TaskOriginSignerResult[] = [];
+
+  for (const [role, commonName] of roles) {
     const label = TASK_ORIGIN_ROLE_LABELS[role];
     console.log(`🔐 Validating ${label} signature...`);
     try {
-      results.push(await validateSigner(taskOriginDir, signatureDir, role, allowedDir, commonName));
+      results.push(await validateSigner(signatureDir, role, allowedDir, tarball, commonName));
       console.log(`  ✓ ${label} signature verified`);
     } catch (error) {
       const message = error instanceof Error ? error.message : 'Unknown error';

@@ -151,7 +151,7 @@ describe('POST /api/install-deps', () => {
 
     expect(res.status).toBe(403);
     expect(await res.json()).toEqual({
-      error: `Task path is outside the catalog root: ${await fs.realpath(outside)}`,
+      error: `Symbolic links are not allowed inside ${fixtureRoot}: ${taskPath}`,
     });
     expect(mockExec).not.toHaveBeenCalled();
   });

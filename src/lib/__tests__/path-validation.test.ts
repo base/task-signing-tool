@@ -2,7 +2,13 @@ import { afterEach, beforeEach, describe, expect, it } from '@jest/globals';
 import { promises as fs } from 'fs';
 import os from 'os';
 import path from 'path';
-import { assertRealPathWithinDir, assertWithinDir } from '../path-validation';
+import {
+  assertNoSymlinksWithinDir,
+  assertNoSymlinksWithinDirSync,
+  assertRealPathWithinDir,
+  assertWithinDir,
+  PathValidationError,
+} from '../path-validation';
 
 describe('assertWithinDir', () => {
   it('accepts paths equal to or nested inside allowedDir', () => {
@@ -87,5 +93,77 @@ describe('assertRealPathWithinDir', () => {
     await expect(assertRealPathWithinDir(loopA, allowedDir)).rejects.toMatchObject({
       code: 'ELOOP',
     });
+  });
+});
+
+describe('assertNoSymlinksWithinDir (async and sync)', () => {
+  let sandboxRoot: string;
+  let allowedDir: string;
+  let insideDir: string;
+  let outsideDir: string;
+
+  beforeEach(async () => {
+    sandboxRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'path-nosym-'));
+    allowedDir = path.join(sandboxRoot, 'allowed');
+    insideDir = path.join(allowedDir, 'inside');
+    outsideDir = path.join(sandboxRoot, 'outside');
+    await fs.mkdir(insideDir, { recursive: true });
+    await fs.mkdir(outsideDir, { recursive: true });
+  });
+
+  afterEach(async () => {
+    await fs.rm(sandboxRoot, { recursive: true, force: true });
+  });
+
+  it('accepts clean nested paths, nonexistent tails, non-directory intermediates, and symlinked root aliases', async () => {
+    const filePath = path.join(insideDir, 'file.json');
+    await fs.writeFile(filePath, '{}');
+    const missingTail = path.join(insideDir, 'missing', 'nested.json');
+    const beneathFile = path.join(filePath, 'child');
+    const alias = path.join(sandboxRoot, 'alias');
+    await fs.symlink(allowedDir, alias);
+    const aliasFile = path.join(alias, 'inside', 'file.json');
+
+    for (const [target, dir] of [
+      [filePath, allowedDir],
+      [missingTail, allowedDir],
+      [beneathFile, allowedDir],
+      [aliasFile, alias],
+    ] as const) {
+      await expect(assertNoSymlinksWithinDir(target, dir)).resolves.toBe(path.resolve(target));
+      expect(assertNoSymlinksWithinDirSync(target, dir)).toBe(path.resolve(target));
+    }
+  });
+
+  it('rejects lexical traversal, in-dir symlinks, escaping symlinks, broken symlinks, and symlink loops', async () => {
+    const targetFile = path.join(insideDir, 'real.json');
+    await fs.writeFile(targetFile, '{}');
+    const inDirLink = path.join(insideDir, 'in-dir.json');
+    const escapeLink = path.join(allowedDir, 'escape');
+    const brokenLink = path.join(allowedDir, 'broken');
+    const loopA = path.join(allowedDir, 'loop-a');
+    const loopB = path.join(allowedDir, 'loop-b');
+    await fs.symlink(targetFile, inDirLink);
+    await fs.symlink(outsideDir, escapeLink);
+    await fs.symlink(path.join(insideDir, 'does-not-exist'), brokenLink);
+    await fs.symlink(loopB, loopA);
+    await fs.symlink(loopA, loopB);
+
+    const rejectedPaths = [
+      path.join(allowedDir, '..', 'outside'),
+      inDirLink,
+      path.join(escapeLink, 'file.json'),
+      path.join(brokenLink, 'child'),
+      path.join(loopA, 'child'),
+    ];
+
+    for (const candidate of rejectedPaths) {
+      await expect(assertNoSymlinksWithinDir(candidate, allowedDir)).rejects.toThrow(
+        PathValidationError
+      );
+      expect(() => assertNoSymlinksWithinDirSync(candidate, allowedDir)).toThrow(
+        PathValidationError
+      );
+    }
   });
 });

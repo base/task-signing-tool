@@ -2,6 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import { getValidationSummary, parseFromString } from './parser';
 import { NetworkType, TaskStatus, Upgrade } from './types';
+import { assertNoSymlinksWithinDirSync, PathValidationError } from './path-validation';
 
 let cachedRoot: string | null = null;
 let cachedCatalog: ReturnType<typeof createTaskCatalog> | null = null;
@@ -85,36 +86,20 @@ function taskDirs(root: string, taskId: string, network: string) {
   };
 }
 
-function resolveExistingAncestor(dir: string): string {
+function assertContainedPath(root: string, filePath: string): void {
   try {
-    return fs.realpathSync(dir);
+    assertNoSymlinksWithinDirSync(filePath, root);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-    if (fs.lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink()) {
-      const realParent = resolveExistingAncestor(path.dirname(dir));
-      return resolveExistingAncestor(path.resolve(realParent, fs.readlinkSync(dir)));
+    if (error instanceof PathValidationError) {
+      throw new TaskCatalogError('outside-root', error.message);
     }
-    const parent = path.dirname(dir);
-    if (parent === dir) throw error;
-    return path.join(resolveExistingAncestor(parent), path.basename(dir));
+    throw error;
   }
 }
 
-function assertInsideRoot(root: string, dir: string): void {
-  const relative = path.relative(root, dir);
-  if (relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
-    throw new TaskCatalogError('outside-root', `Task path is outside the catalog root: ${dir}`);
-  }
-}
-
-function assertContainedPath(root: string, realRoot: string, filePath: string): void {
-  assertInsideRoot(root, path.resolve(filePath));
-  assertInsideRoot(realRoot, resolveExistingAncestor(filePath));
-}
-
-function isListingPathInsideRoot(root: string, realRoot: string, filePath: string): boolean {
+function isListingPathInsideRoot(root: string, filePath: string): boolean {
   try {
-    assertContainedPath(root, realRoot, filePath);
+    assertContainedPath(root, filePath);
     return true;
   } catch (error) {
     if (error instanceof TaskCatalogError && error.kind === 'outside-root') {
@@ -130,9 +115,8 @@ export function createTaskCatalog(root: string) {
     assertValidId(taskId);
     assertValidId(network);
     const dirs = taskDirs(root, taskId, network);
-    const realRoot = resolveExistingAncestor(root);
     for (const dir of Object.values(dirs)) {
-      assertContainedPath(root, realRoot, dir);
+      assertContainedPath(root, dir);
     }
     return dirs;
   };
@@ -142,8 +126,7 @@ export function createTaskCatalog(root: string) {
     listProfiles: (taskId: string, network: string) => {
       const { taskOriginDir } = checkedTaskDirs(taskId, network);
       const validationsDir = path.join(taskOriginDir, 'validations');
-      const realRoot = resolveExistingAncestor(root);
-      assertContainedPath(root, realRoot, validationsDir);
+      assertContainedPath(root, validationsDir);
       let entries: fs.Dirent[];
       try {
         entries = fs.readdirSync(validationsDir, { withFileTypes: true });
@@ -160,14 +143,11 @@ export function createTaskCatalog(root: string) {
         .filter(entry => {
           if (!entry.name.endsWith('.json')) return false;
           if (entry.isFile()) return true;
-          if (!entry.isSymbolicLink()) return false;
-          const profilePath = path.join(validationsDir, entry.name);
-          if (!isListingPathInsideRoot(root, realRoot, profilePath)) return false;
-          try {
-            return fs.statSync(profilePath).isFile();
-          } catch {
-            return false;
-          }
+          if (entry.isSymbolicLink() || entry.isDirectory()) return false;
+          const stat = fs.lstatSync(path.join(validationsDir, entry.name), {
+            throwIfNoEntry: false,
+          });
+          return Boolean(stat?.isFile());
         })
         .map(entry => entry.name.slice(0, -5))
         .sort()
@@ -185,7 +165,17 @@ export function createTaskCatalog(root: string) {
       assertValidId(name);
       const { taskOriginDir } = taskDirs(root, taskId, network);
       const profilePath = path.join(taskOriginDir, 'validations', `${name}.json`);
-      assertContainedPath(root, resolveExistingAncestor(root), profilePath);
+      assertContainedPath(root, profilePath);
+      const stat = fs.lstatSync(profilePath, { throwIfNoEntry: false });
+      if (!stat) {
+        throw new TaskCatalogError('not-found', `Validation profile not found: ${profilePath}`);
+      }
+      if (!stat.isFile()) {
+        throw new TaskCatalogError(
+          'invalid-profile',
+          `Validation profile is not a regular file: ${profilePath}`
+        );
+      }
       let content: string;
       try {
         content = fs.readFileSync(profilePath, 'utf-8');
@@ -293,8 +283,7 @@ function deriveDateFromFolder(folderName: string): string {
 function getUpgradeOption(
   contractDeploymentsPath: string,
   taskId: string,
-  network: NetworkType,
-  realRoot: string
+  network: NetworkType
 ): Upgrade | undefined {
   const {
     evmDir: evmPath,
@@ -304,7 +293,7 @@ function getUpgradeOption(
   const validationsPath = path.join(networkConfigPath, 'validations');
   if (
     ![taskPath, networkConfigPath, validationsPath].every(dir =>
-      isListingPathInsideRoot(contractDeploymentsPath, realRoot, dir)
+      isListingPathInsideRoot(contractDeploymentsPath, dir)
     )
   ) {
     return undefined;
@@ -328,7 +317,7 @@ function getUpgradeOption(
     path.join(evmPath, 'README.md'),
   ].find(
     filePath =>
-      isListingPathInsideRoot(contractDeploymentsPath, realRoot, filePath) &&
+      isListingPathInsideRoot(contractDeploymentsPath, filePath) &&
       fs.existsSync(filePath) &&
       fs.statSync(filePath).isFile()
   );
@@ -355,8 +344,7 @@ function getUpgradeOption(
 function listTasks(contractDeploymentsPath: string, network: NetworkType): Upgrade[] {
   assertValidId(network);
   const tasksPath = path.join(contractDeploymentsPath, 'active', 'evm', 'tasks');
-  const realRoot = resolveExistingAncestor(contractDeploymentsPath);
-  if (!isListingPathInsideRoot(contractDeploymentsPath, realRoot, tasksPath)) return [];
+  if (!isListingPathInsideRoot(contractDeploymentsPath, tasksPath)) return [];
 
   if (!isDirectory(tasksPath)) {
     return [];
@@ -367,7 +355,7 @@ function listTasks(contractDeploymentsPath: string, network: NetworkType): Upgra
       .readdirSync(tasksPath, { withFileTypes: true })
       .filter(dirent => dirent.isDirectory())
       .filter(dirent => /^\d{4}-\d{2}-\d{2}-/.test(dirent.name))
-      .map(dirent => getUpgradeOption(contractDeploymentsPath, dirent.name, network, realRoot))
+      .map(dirent => getUpgradeOption(contractDeploymentsPath, dirent.name, network))
       .filter((option): option is Upgrade => option !== undefined)
       .sort((a, b) => b.id.localeCompare(a.id));
   } catch (error) {
