@@ -11,7 +11,6 @@ import {
   createDeterministicTarball,
   buildAndValidateSignature,
   verifyTarballSignature,
-  verifyTaskOrigin,
 } from '../src/lib/task-origin-validate';
 import type { TaskOriginVerifyOptions } from '../src/lib/task-origin-validate';
 
@@ -325,18 +324,28 @@ describe('buildAndValidateSignature', () => {
       }
     );
 
-    it('verifies a prebuilt tarball buffer via verifyTarballSignature without touching the task folder', async () => {
+    it('verifies all three fixture signatures against one prebuilt tarball buffer via verifyTarballSignature', async () => {
       const tarball = await buildDeterministicTarballBuffer(VALID_TASK_FOLDER);
       const mkdtempSpy = jest.spyOn(fs, 'mkdtemp');
 
-      await expect(
-        verifyTarballSignature({
-          tarball,
-          signatureFile: path.join(VALID_SIGNATURES_DIR, 'creator-signature.json'),
-          commonName: TASK_CREATOR_EMAIL,
-          role: 'taskCreator',
-        })
-      ).resolves.toBeUndefined();
+      for (const [role, signatureFileName, commonName] of [
+        ['taskCreator', 'creator-signature.json', TASK_CREATOR_EMAIL],
+        ['baseFacilitator', 'base-facilitator-signature.json', 'base-facilitators'],
+        [
+          'securityCouncilFacilitator',
+          'base-sc-facilitator-signature.json',
+          'base-sc-facilitators',
+        ],
+      ] as const) {
+        await expect(
+          verifyTarballSignature({
+            tarball,
+            signatureFile: path.join(VALID_SIGNATURES_DIR, signatureFileName),
+            commonName,
+            role,
+          })
+        ).resolves.toBeUndefined();
+      }
       expect(mkdtempSpy).not.toHaveBeenCalled();
     });
 
@@ -349,7 +358,7 @@ describe('buildAndValidateSignature', () => {
         await fs.cp(VALID_SIGNATURES_DIR, sigDir, { recursive: true });
 
         await expect(
-          verifyTaskOrigin({
+          buildAndValidateSignature({
             taskFolderPath: taskDir,
             signatureFile: path.join(sigDir, 'creator-signature.json'),
             commonName: TASK_CREATOR_EMAIL,

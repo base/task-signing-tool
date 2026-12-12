@@ -112,7 +112,7 @@ async function validateSigner(
 /**
  * Validates task origin signatures. Aggregates all results and returns instead of throwing.
  */
-export async function runTaskOriginValidation(
+async function runTaskOriginValidation(
   taskOriginDir: string,
   signatureDir: string,
   config: TaskOriginValidationConfig,

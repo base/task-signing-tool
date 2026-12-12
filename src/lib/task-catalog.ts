@@ -88,7 +88,10 @@ function taskDirs(root: string, taskId: string, network: string) {
 
 function assertContainedPath(root: string, filePath: string): void {
   try {
-    assertNoSymlinksWithinDirSync(filePath, root);
+    const normalized = assertNoSymlinksWithinDirSync(filePath, root);
+    if (normalized !== filePath) {
+      throw new TaskCatalogError('outside-root', `Non-normalized path is not allowed: ${filePath}`);
+    }
   } catch (error) {
     if (error instanceof PathValidationError) {
       throw new TaskCatalogError('outside-root', error.message);

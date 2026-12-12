@@ -155,7 +155,7 @@ async function packValidatedTaskFolder(
   }
   try {
     const libStats = await fs.lstat(libPath);
-    if (!libStats.isDirectory()) {
+    if (libStats.isFile()) {
       console.warn(
         '⚠️  Warning: lib/ exists but is not a directory. This may affect tarball reproducibility.'
       );
@@ -387,25 +387,6 @@ export async function verifyTarballSignature(
 
 export async function buildAndValidateSignature(options: TaskOriginVerifyOptions): Promise<void> {
   const { taskFolderPath, signatureFile, commonName, role, allowedDir } = options;
-  console.log(`  Task folder: ${taskFolderPath}`);
-
-  const resolvedSignatureFile = await validateSignatureFilePath(signatureFile, allowedDir);
-  const { resolvedTaskFolderPath, resolvedAllowedDir } = await validateTaskFolderPath(
-    taskFolderPath,
-    allowedDir
-  );
-  const tarball = await packValidatedTaskFolder(resolvedTaskFolderPath, resolvedAllowedDir);
-  await validateNormalizedSignatureWithTarball(
-    resolvedSignatureFile,
-    signatureFile,
-    tarball,
-    commonName,
-    role
-  );
-}
-
-export async function verifyTaskOrigin(options: TaskOriginVerifyOptions): Promise<void> {
-  const { taskFolderPath, signatureFile, commonName, role, allowedDir } = options;
   if (!taskFolderPath || !signatureFile || !commonName || !role) {
     throw new Error('Task folder path, signature file, commonName, and role are required');
   }
@@ -416,18 +397,13 @@ export async function verifyTaskOrigin(options: TaskOriginVerifyOptions): Promis
   );
   const resolvedSignatureFile = await validateSignatureFilePath(signatureFile, allowedDir);
 
-  try {
-    console.log(`  Task folder: ${taskFolderPath}`);
-    const tarball = await packValidatedTaskFolder(resolvedTaskFolderPath, resolvedAllowedDir);
-    await validateNormalizedSignatureWithTarball(
-      resolvedSignatureFile,
-      signatureFile,
-      tarball,
-      commonName,
-      role
-    );
-  } catch (error) {
-    console.error('❌ Verification failed:', error);
-    throw error;
-  }
+  console.log(`  Task folder: ${taskFolderPath}`);
+  const tarball = await packValidatedTaskFolder(resolvedTaskFolderPath, resolvedAllowedDir);
+  await validateNormalizedSignatureWithTarball(
+    resolvedSignatureFile,
+    signatureFile,
+    tarball,
+    commonName,
+    role
+  );
 }
