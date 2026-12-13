@@ -116,7 +116,14 @@ export async function buildAndValidateSignature(options: TaskOriginVerifyOptions
 
   // Extract the bundle containing both the signature and certificate chain
   console.log(`  Signature: ${signatureFile}`);
-  const bundleSigJSON = JSON.parse(await fs.readFile(signatureFile, 'utf8'));
+  let bundleSigJSON;
+  try {
+    bundleSigJSON = JSON.parse(await fs.readFile(signatureFile, 'utf8'));
+  } catch (error) {
+    throw new Error(
+      `Failed to parse signature bundle JSON at ${signatureFile}: ${error instanceof Error ? error.message : String(error)}`
+    );
+  }
   const bundleSig = bundleFromJSON(bundleSigJSON);
 
   // Regenerate the tarball from the provided task folder
