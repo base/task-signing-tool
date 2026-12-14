@@ -18,7 +18,7 @@ import {
   resolveSignatureHash,
   FacilitatorType,
 } from '../scripts/genTaskOriginSig';
-import { createDeterministicTarball } from '../src/lib/task-origin-validate';
+import { buildDeterministicTarballBuffer } from '../src/lib/task-origin-validate';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FIXTURES_DIR = path.resolve(__dirname, 'fixtures');
@@ -152,9 +152,19 @@ describe('verifyAllSignatures', () => {
   registerVerificationHooks();
 
   it('validates successfully when all 3 signatures are valid', async () => {
+    const tmpBefore = (await fsp.readdir(os.tmpdir())).filter(name =>
+      name.startsWith('task-origin-')
+    );
+    const cwdBefore = (await fsp.readdir(process.cwd())).filter(name => name.endsWith('.tar'));
     await verifyAllSignatures(VALID_TASK_FOLDER, VALID_SIGNATURES_DIR, TASK_CREATOR_EMAIL);
 
     expect(process.exitCode).toBeUndefined();
+    expect(
+      (await fsp.readdir(os.tmpdir())).filter(name => name.startsWith('task-origin-'))
+    ).toEqual(tmpBefore);
+    expect((await fsp.readdir(process.cwd())).filter(name => name.endsWith('.tar'))).toEqual(
+      cwdBefore
+    );
   });
 
   it('fails validation when one or more signatures are missing', async () => {
@@ -173,6 +183,28 @@ describe('verifyAllSignatures', () => {
     await verifyAllSignatures(VALID_TASK_FOLDER, VALID_SIGNATURES_DIR, WRONG_TASK_CREATOR_EMAIL);
 
     expect(process.exitCode).toBe(1);
+  });
+
+  it('records failure for all three roles and sets exitCode to 1 when tarball build fails', async () => {
+    const directory = await fsp.mkdtemp(path.join(os.tmpdir(), 'verify-all-symlink-'));
+    try {
+      await fsp.mkdir(path.join(directory, 'lib'));
+      const realFile = path.join(directory, 'task.json');
+      await fsp.writeFile(realFile, '{}');
+      await fsp.symlink(realFile, path.join(directory, 'link.json'));
+
+      await verifyAllSignatures(directory, VALID_SIGNATURES_DIR, TASK_CREATOR_EMAIL);
+
+      expect(process.exitCode).toBe(1);
+      const output = (console.log as jest.Mock).mock.calls.map(call => call.join(' ')).join('\n');
+      expect(output).toContain('✗ Task Creator');
+      expect(output).toContain('✗ Base Facilitator');
+      expect(output).toContain('✗ Security Council Facilitator');
+      expect(output).toContain('TOTAL: 0/3 signatures valid');
+      expect(output).toMatch(/Symbolic links.*link\.json/i);
+    } finally {
+      await fsp.rm(directory, { recursive: true, force: true });
+    }
   });
 });
 
@@ -193,6 +225,10 @@ describe('signTaskWithCert', () => {
   });
 
   it('generate sigstore v0.2 bundle', async () => {
+    const tmpBefore = (await fsp.readdir(os.tmpdir())).filter(name =>
+      name.startsWith('task-origin-')
+    );
+    const cwdBefore = (await fsp.readdir(process.cwd())).filter(name => name.endsWith('.tar'));
     const { keyPath, certPath } = generateSelfSignedCertificate(
       directory,
       'user:///test@example.com'
@@ -220,10 +256,15 @@ describe('signTaskWithCert', () => {
     expect(bundle.messageSignature.messageDigest.algorithm).toBe('SHA2_256'); // RSA key -> SHA-256
     expect(bundle.verificationMaterial.x509CertificateChain.certificates[0].rawBytes).toBeTruthy();
 
-    const tarballPath = await createDeterministicTarball(taskFolder);
-    const tarball = await fsp.readFile(tarballPath);
+    const tarball = await buildDeterministicTarballBuffer(taskFolder);
     const expectedDigest = createHash('sha256').update(new Uint8Array(tarball)).digest('base64');
     expect(bundle.messageSignature.messageDigest.digest).toBe(expectedDigest);
+    expect(
+      (await fsp.readdir(os.tmpdir())).filter(name => name.startsWith('task-origin-'))
+    ).toEqual(tmpBefore);
+    expect((await fsp.readdir(process.cwd())).filter(name => name.endsWith('.tar'))).toEqual(
+      cwdBefore
+    );
   });
 });
 

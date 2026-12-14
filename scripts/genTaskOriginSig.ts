@@ -13,8 +13,10 @@ import { pem as pemUtils } from '@sigstore/core';
 import { HashAlgorithm } from '@sigstore/protobuf-specs';
 import {
   buildAndValidateSignature,
+  buildDeterministicTarballBuffer,
   createDeterministicTarball,
   getURIPrefix,
+  verifyTarballSignature,
 } from '@/lib/task-origin-validate';
 import { TASK_ORIGIN_SIGNATURE_FILE_NAMES, TASK_ORIGIN_COMMON_NAMES } from '@/lib/constants';
 import trustedRoot from '@/lib/config/trusted-root.json';
@@ -225,8 +227,7 @@ export async function signTaskWithCert(
   const signatureFileName = TASK_ORIGIN_SIGNATURE_FILE_NAMES[role];
   const signatureFileOut = path.join(signatureDir, signatureFileName);
 
-  const tarballPath = await createDeterministicTarball(taskFolderPath);
-  console.log(`  Tarball: ${tarballPath}`);
+  const tarball = await buildDeterministicTarballBuffer(taskFolderPath);
 
   const keyPem = await fs.readFile(keyPath, 'utf8');
   const certificateChainPem = await fs.readFile(certPath, 'utf8');
@@ -245,7 +246,6 @@ export async function signTaskWithCert(
     witnesses: [new TSAWitness({ tsaBaseURL: TSA_BASE_URL })],
   });
 
-  const tarball = await fs.readFile(tarballPath);
   const bundle = await bundler.create({ data: tarball });
 
   if (bundle.content.$case === 'messageSignature') {
@@ -395,39 +395,53 @@ export async function verifyAllSignatures(
     'securityCouncilFacilitator',
   ];
 
-  for (const role of allRoles) {
-    const roleName = roleDisplayNames[role];
-    const signatureFileName = TASK_ORIGIN_SIGNATURE_FILE_NAMES[role];
-    const signatureFile = path.join(signatureDir, signatureFileName);
-
-    const identity =
-      role === 'taskCreator' ? taskCreatorCommonName : TASK_ORIGIN_COMMON_NAMES[role];
-
-    try {
-      // Check if signature file exists
-      await fs.access(signatureFile);
-
-      // Validate the signature
-      await buildAndValidateSignature({
-        taskFolderPath,
-        signatureFile,
-        commonName: identity,
-        role,
-      });
-
+  let tarball: Buffer | undefined;
+  try {
+    tarball = await buildDeterministicTarballBuffer(taskFolderPath);
+  } catch (error) {
+    const errorMessage = error instanceof Error ? error.message : String(error);
+    for (const role of allRoles) {
+      const signatureFile = path.join(signatureDir, TASK_ORIGIN_SIGNATURE_FILE_NAMES[role]);
       results.push({
-        roleName,
-        success: true,
-        signatureFile,
-      });
-    } catch (error) {
-      const errorMessage = error instanceof Error ? error.message : String(error);
-      results.push({
-        roleName,
+        roleName: roleDisplayNames[role],
         success: false,
         error: errorMessage,
         signatureFile,
       });
+    }
+  }
+
+  if (tarball) {
+    for (const role of allRoles) {
+      const roleName = roleDisplayNames[role];
+      const signatureFileName = TASK_ORIGIN_SIGNATURE_FILE_NAMES[role];
+      const signatureFile = path.join(signatureDir, signatureFileName);
+
+      const identity =
+        role === 'taskCreator' ? taskCreatorCommonName : TASK_ORIGIN_COMMON_NAMES[role];
+
+      try {
+        await verifyTarballSignature({
+          tarball,
+          signatureFile,
+          commonName: identity,
+          role,
+        });
+
+        results.push({
+          roleName,
+          success: true,
+          signatureFile,
+        });
+      } catch (error) {
+        const errorMessage = error instanceof Error ? error.message : String(error);
+        results.push({
+          roleName,
+          success: false,
+          error: errorMessage,
+          signatureFile,
+        });
+      }
     }
   }
 

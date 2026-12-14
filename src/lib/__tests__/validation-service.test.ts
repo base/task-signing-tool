@@ -30,6 +30,15 @@ jest.unstable_mockModule('../state-diff', () => ({
   },
 }));
 
+const actualTaskOrigin = await import('../task-origin-validate');
+const mockVerifyTarballSignature = jest.fn(actualTaskOrigin.verifyTarballSignature);
+
+jest.unstable_mockModule('../task-origin-validate', () => ({
+  ...actualTaskOrigin,
+  verifyTarballSignature: (...args: Parameters<typeof actualTaskOrigin.verifyTarballSignature>) =>
+    mockVerifyTarballSignature(...args),
+}));
+
 describe('validateUpgrade', () => {
   const originalCwd = process.cwd();
   const opts = {
@@ -122,7 +131,101 @@ describe('validateUpgrade', () => {
     expect(result).toMatchObject({ ledgerId: 7 });
   });
 
-  it('verifies all task origin signatures with their role identities', async () => {
+  it('runs state-diff simulation after all three task origin signatures pass and reuses one tarball', async () => {
+    mockSimulate.mockClear();
+    mockVerifyTarballSignature.mockClear();
+    const beforeTmp = (await fs.readdir(os.tmpdir())).filter(name =>
+      name.startsWith('task-origin-')
+    );
+    const beforeCwdTars = (await fs.readdir(process.cwd())).filter(name => name.endsWith('.tar'));
+    const signedOpts = { ...opts, upgradeId: '2026-01-01-validate-signed-pass' };
+    const taskPath = path.join(fixtureRoot, 'active/evm/tasks', signedOpts.upgradeId);
+    const networkConfigDir = path.join(taskPath, 'config', signedOpts.network);
+    const signaturesDir = path.join(taskPath, 'signatures', signedOpts.network);
+    const fixturesDir = path.join(originalCwd, '__tests__/fixtures');
+    await fs.cp(path.join(fixturesDir, 'valid-task/config/chain1'), networkConfigDir, {
+      recursive: true,
+    });
+    await fs.cp(path.join(fixturesDir, 'signatures/valid'), signaturesDir, { recursive: true });
+    await fs.mkdir(path.join(networkConfigDir, 'validations'), { recursive: true });
+    await fs.writeFile(
+      path.join(networkConfigDir, 'validations/signer.json'),
+      JSON.stringify({
+        ...config,
+        skipTaskOriginValidation: false,
+        taskOriginConfig: { taskCreator: { commonName: 'alexis.williams.1@coinbase.com' } },
+      })
+    );
+
+    mockVerifyTarballSignature.mockResolvedValue(undefined);
+    const readdirSpy = jest.spyOn(fs, 'readdir');
+    const log = jest.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      const result = await validateUpgrade(signedOpts);
+
+      expect(result.taskOriginValidation).toEqual({
+        enabled: true,
+        results: [
+          { role: 'taskCreator', success: true },
+          { role: 'baseFacilitator', success: true },
+          { role: 'securityCouncilFacilitator', success: true },
+        ],
+      });
+      expect(result.ledgerId).toBe(7);
+      expect(mockSimulate).toHaveBeenCalledTimes(1);
+      expect(mockVerifyTarballSignature).toHaveBeenCalledTimes(3);
+      const calls = mockVerifyTarballSignature.mock.calls.map(([arg]) => arg);
+      expect(calls[0].tarball).toBeInstanceOf(Buffer);
+      expect(calls[1].tarball).toBe(calls[0].tarball);
+      expect(calls[2].tarball).toBe(calls[0].tarball);
+      expect(
+        calls.map(({ role, commonName, signatureFile, allowedDir }) => ({
+          role,
+          commonName,
+          signatureFile,
+          allowedDir,
+        }))
+      ).toEqual([
+        {
+          role: 'taskCreator',
+          commonName: 'alexis.williams.1@coinbase.com',
+          signatureFile: path.join(signaturesDir, 'creator-signature.json'),
+          allowedDir: fixtureRoot,
+        },
+        {
+          role: 'baseFacilitator',
+          commonName: 'base-facilitators',
+          signatureFile: path.join(signaturesDir, 'base-facilitator-signature.json'),
+          allowedDir: fixtureRoot,
+        },
+        {
+          role: 'securityCouncilFacilitator',
+          commonName: 'base-sc-facilitators',
+          signatureFile: path.join(signaturesDir, 'base-sc-facilitator-signature.json'),
+          allowedDir: fixtureRoot,
+        },
+      ]);
+      expect(log).toHaveBeenCalledWith('  ✓ Task Creator signature verified');
+      expect(log).toHaveBeenCalledWith('  ✓ Base Facilitator signature verified');
+      expect(log).toHaveBeenCalledWith('  ✓ Security Council Facilitator signature verified');
+      const rootWalks = readdirSpy.mock.calls.filter(([dir]) => dir === networkConfigDir);
+      expect(rootWalks).toHaveLength(1);
+    } finally {
+      mockVerifyTarballSignature.mockImplementation(actualTaskOrigin.verifyTarballSignature);
+      readdirSpy.mockRestore();
+      log.mockRestore();
+    }
+
+    const afterTmp = (await fs.readdir(os.tmpdir())).filter(name =>
+      name.startsWith('task-origin-')
+    );
+    const afterCwdTars = (await fs.readdir(process.cwd())).filter(name => name.endsWith('.tar'));
+    expect(afterTmp).toEqual(beforeTmp);
+    expect(afterCwdTars).toEqual(beforeCwdTars);
+  });
+
+  it('rejects a symlinked validation profile instead of following it', async () => {
+    mockSimulate.mockClear();
     const signedOpts = { ...opts, upgradeId: '2026-01-01-signed-upgrade' };
     const taskPath = path.join(fixtureRoot, 'active/evm/tasks', signedOpts.upgradeId);
     const networkConfigDir = path.join(taskPath, 'config', signedOpts.network);
@@ -145,27 +248,59 @@ describe('validateUpgrade', () => {
       })
     );
     await fs.mkdir(path.join(networkConfigDir, 'validations'));
-    // Symlinks are excluded from the signed tarball; keep the profile inside the allowed root.
     await fs.symlink(profilePath, path.join(networkConfigDir, 'validations/signer.json'));
 
-    const log = jest.spyOn(console, 'log').mockImplementation(() => {});
-    try {
-      const result = await validateUpgrade(signedOpts);
+    await expect(validateUpgrade(signedOpts)).rejects.toThrow(TaskCatalogError);
+    await expect(validateUpgrade(signedOpts)).rejects.toMatchObject({ kind: 'outside-root' });
+    expect(mockSimulate).not.toHaveBeenCalled();
+  });
 
-      expect(result.taskOriginValidation).toEqual({
-        enabled: true,
-        results: [
-          { role: 'taskCreator', success: true },
-          { role: 'baseFacilitator', success: true },
-          { role: 'securityCouncilFacilitator', success: true },
-        ],
-      });
-      expect(log).toHaveBeenCalledWith('  ✓ Task Creator signature verified');
-      expect(log).toHaveBeenCalledWith('  ✓ Base Facilitator signature verified');
-      expect(log).toHaveBeenCalledWith('  ✓ Security Council Facilitator signature verified');
-    } finally {
-      log.mockRestore();
-    }
+  it('fails closed when config/<network>/ contains a symlink outside the validation profile', async () => {
+    mockSimulate.mockClear();
+    const symlinkOpts = { ...opts, upgradeId: '2026-01-01-symlink-in-config' };
+    const networkConfigDir = path.join(
+      fixtureRoot,
+      'active/evm/tasks',
+      symlinkOpts.upgradeId,
+      'config',
+      symlinkOpts.network
+    );
+    await fs.mkdir(path.join(networkConfigDir, 'validations'), { recursive: true });
+    await fs.writeFile(
+      path.join(networkConfigDir, 'validations/signer.json'),
+      JSON.stringify({
+        ...config,
+        skipTaskOriginValidation: false,
+        taskOriginConfig: { taskCreator: { commonName: 'test-creator' } },
+      })
+    );
+    const targetFile = path.join(fixtureRoot, 'sneaky.sol');
+    await fs.writeFile(targetFile, '// sneaky');
+    await fs.symlink(targetFile, path.join(networkConfigDir, 'sneaky.sol'));
+
+    const result = await validateUpgrade(symlinkOpts);
+
+    expect(result.taskOriginValidation).toEqual({
+      enabled: true,
+      results: [
+        {
+          role: 'taskCreator',
+          success: false,
+          error: expect.stringMatching(/Symbolic links.*sneaky\.sol/i),
+        },
+        {
+          role: 'baseFacilitator',
+          success: false,
+          error: expect.stringMatching(/Symbolic links.*sneaky\.sol/i),
+        },
+        {
+          role: 'securityCouncilFacilitator',
+          success: false,
+          error: expect.stringMatching(/Symbolic links.*sneaky\.sol/i),
+        },
+      ],
+    });
+    expect(mockSimulate).not.toHaveBeenCalled();
   });
 
   it('forwards AbortSignal to simulate and propagates rejections without console.error noise', async () => {
