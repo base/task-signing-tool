@@ -8,19 +8,15 @@
 npm ci
 ```
 
-2. Run the server
+2. Build and start the server (bound to `127.0.0.1` with strict CSP)
 
 ```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+npm run build && npm run start
 ```
 
-3. Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+For local development with hot reload, run `npm run dev`.
+
+3. Open [http://127.0.0.1:3000](http://127.0.0.1:3000) in your browser.
 
 ## Task Repository Integration
 
