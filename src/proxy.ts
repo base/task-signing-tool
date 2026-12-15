@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 
 const LOOPBACK_HOST_RE = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::([1-9]\d{0,4}))?$/i;
 const SAFE_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+const STATIC_ASSET_RE = /^\/(?:_next\/static(?:\/|$)|favicon\.(?:png|ico)$)/;
 
 function generateNonce(): string {
   const bytes = new Uint8Array(16);
@@ -43,6 +44,8 @@ function forbiddenResponse(error: string): NextResponse {
         'X-Frame-Options': 'DENY',
         'X-Content-Type-Options': 'nosniff',
         'Referrer-Policy': 'no-referrer',
+        'Cross-Origin-Resource-Policy': 'same-origin',
+        'Cross-Origin-Opener-Policy': 'same-origin',
       },
     }
   );
@@ -95,7 +98,7 @@ function buildContentSecurityPolicy(nonce: string, isDev: boolean): string {
   const scriptSrc = `script-src 'self' 'nonce-${nonce}' 'strict-dynamic'${isDev ? " 'unsafe-eval'" : ''}`;
   const styleSrc = isDev ? "style-src 'self' 'unsafe-inline'" : "style-src 'self'";
   const connectSrc = isDev
-    ? "connect-src 'self' ws://127.0.0.1:* ws://localhost:*"
+    ? "connect-src 'self' ws://127.0.0.1:* ws://localhost:* ws://[::1]:*"
     : "connect-src 'self'";
 
   return [
@@ -118,6 +121,10 @@ export function proxy(request: NextRequest) {
     return rejection;
   }
 
+  if (STATIC_ASSET_RE.test(request.nextUrl.pathname)) {
+    return NextResponse.next();
+  }
+
   const isDev = process.env.NODE_ENV === 'development';
   const nonce = generateNonce();
   const csp = buildContentSecurityPolicy(nonce, isDev);
@@ -134,12 +141,3 @@ export function proxy(request: NextRequest) {
   response.headers.set('Content-Security-Policy', csp);
   return response;
 }
-
-export const config = {
-  matcher: [
-    /*
-     * Match all request paths except static asset bundles and favicons.
-     */
-    '/((?!_next/static|_next/image|favicon\\.png|favicon\\.ico).*)',
-  ],
-};

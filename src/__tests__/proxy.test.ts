@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from '@jest/globals';
 import { NextRequest } from 'next/server';
-import { config, proxy } from '@/proxy';
+import { proxy } from '@/proxy';
 
 function extractNonce(csp: string | null): string | null {
   if (!csp) return null;
@@ -84,7 +84,7 @@ describe('proxy CSP and loopback security', () => {
       expect(nonce).toMatch(/^[A-Za-z0-9+/]{22}==$/);
       expect(csp).toContain(`script-src 'self' 'nonce-${nonce}' 'strict-dynamic' 'unsafe-eval'`);
       expect(csp).toContain("style-src 'self' 'unsafe-inline'");
-      expect(csp).toContain("connect-src 'self' ws://127.0.0.1:* ws://localhost:*");
+      expect(csp).toContain("connect-src 'self' ws://127.0.0.1:* ws://localhost:* ws://[::1]:*");
       expect(csp).not.toContain('upgrade-insecure-requests');
     });
   });
@@ -114,6 +114,8 @@ describe('proxy CSP and loopback security', () => {
       const response = proxy(makeRequest('http://127.0.0.1:3000/', { headers: { host } }));
       expect(response.status).toBe(403);
       expect(response.headers.get('X-Content-Type-Options')).toBe('nosniff');
+      expect(response.headers.get('Cross-Origin-Resource-Policy')).toBe('same-origin');
+      expect(response.headers.get('Cross-Origin-Opener-Policy')).toBe('same-origin');
     });
 
     it('rejects requests missing the Host header', () => {
@@ -137,6 +139,56 @@ describe('proxy CSP and loopback security', () => {
       );
       expect(response.status).toBe(200);
     });
+
+    it('normalizes Host case and default HTTP port when matching Origin', () => {
+      setNodeEnv('production');
+      const uppercaseHost = proxy(
+        makeRequest('http://127.0.0.1:3000/api/sign', {
+          method: 'POST',
+          headers: {
+            host: 'LOCALHOST:3000',
+            origin: 'http://localhost:3000',
+            'sec-fetch-site': 'same-origin',
+          },
+        })
+      );
+      expect(uppercaseHost.status).toBe(200);
+
+      const defaultPort = proxy(
+        makeRequest('http://127.0.0.1/api/sign', {
+          method: 'POST',
+          headers: {
+            host: '127.0.0.1:80',
+            origin: 'http://127.0.0.1',
+            'sec-fetch-site': 'same-origin',
+          },
+        })
+      );
+      expect(defaultPort.status).toBe(200);
+    });
+
+    it.each(['GET', 'OPTIONS'])(
+      'rejects cross-origin Origin header on safe %s requests',
+      method => {
+        setNodeEnv('production');
+        const response = proxy(
+          makeRequest('http://127.0.0.1:3000/api/sign', {
+            method,
+            headers: { origin: 'https://evil.example' },
+          })
+        );
+        expect(response.status).toBe(403);
+      }
+    );
+
+    it.each(['PUT', 'PATCH', 'DELETE'])(
+      'requires matching Origin on state-changing %s requests',
+      method => {
+        setNodeEnv('production');
+        const missingOrigin = proxy(makeRequest('http://127.0.0.1:3000/api/sign', { method }));
+        expect(missingOrigin.status).toBe(403);
+      }
+    );
 
     it('rejects state-changing requests missing Origin', () => {
       setNodeEnv('production');
@@ -231,11 +283,38 @@ describe('proxy CSP and loopback security', () => {
     });
   });
 
-  describe('matcher configuration', () => {
-    it('does not exclude prefetch headers or API routes', () => {
-      expect(config.matcher).toEqual([
-        '/((?!_next/static|_next/image|favicon\\.png|favicon\\.ico).*)',
-      ]);
-    });
+  describe('static asset paths', () => {
+    it.each(['/_next/static/chunks/app.js', '/favicon.png', '/favicon.ico'])(
+      'enforces Host and Sec-Fetch-Site on %s while skipping CSP nonce generation',
+      path => {
+        setNodeEnv('production');
+
+        const sameOrigin = proxy(
+          makeRequest(`http://127.0.0.1:3000${path}`, {
+            headers: { 'sec-fetch-site': 'same-origin' },
+          })
+        );
+        expect(sameOrigin.status).toBe(200);
+        expect(sameOrigin.headers.get('Content-Security-Policy')).toBeNull();
+
+        const badHost = proxy(
+          makeRequest(`http://127.0.0.1:3000${path}`, {
+            headers: { host: 'evil.example:3000' },
+          })
+        );
+        expect(badHost.status).toBe(403);
+
+        const crossSite = proxy(
+          makeRequest(`http://127.0.0.1:3000${path}`, {
+            headers: {
+              'sec-fetch-site': 'cross-site',
+              'sec-fetch-mode': 'no-cors',
+              'sec-fetch-dest': 'image',
+            },
+          })
+        );
+        expect(crossSite.status).toBe(403);
+      }
+    );
   });
 });
