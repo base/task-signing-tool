@@ -136,7 +136,7 @@ export const UpgradeSelection: React.FC<UpgradeSelectionProps> = ({ onSelect }) 
             >
               <div className="flex items-start justify-between gap-6">
                 <div className="flex-1 min-w-0">
-                  <div className="flex items-center gap-3 mb-2">
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 mb-2">
                     <Badge
                       variant="neutral"
                       size="sm"
@@ -153,7 +153,7 @@ export const UpgradeSelection: React.FC<UpgradeSelectionProps> = ({ onSelect }) 
                         Standby
                       </Badge>
                     )}
-                    <span className="text-xs text-[var(--cds-text-tertiary)]">
+                    <span className="min-w-0 max-w-full truncate text-xs text-[var(--cds-text-tertiary)]">
                       {option.date ?? option.id}
                     </span>
                   </div>
