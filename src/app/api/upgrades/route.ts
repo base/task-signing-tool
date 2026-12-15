@@ -1,5 +1,5 @@
 import { availableNetworks } from '@/lib/constants';
-import { defaultTaskCatalog } from '@/lib/task-catalog';
+import { compareTasks, defaultTaskCatalog } from '@/lib/task-catalog';
 import { TaskStatus } from '@/lib/types';
 import { NextRequest, NextResponse } from 'next/server';
 
@@ -15,7 +15,6 @@ export function GET(req: NextRequest) {
     return upgrades.filter(upgrade => upgrade.status === TaskStatus.ReadyToSign);
   });
 
-  // Sort by id (newest first) across all networks; per-network lists are sorted independently.
-  allReadyToSignTasks.sort((a, b) => b.id.localeCompare(a.id));
+  allReadyToSignTasks.sort(compareTasks);
   return NextResponse.json(allReadyToSignTasks, { status: 200 });
 }

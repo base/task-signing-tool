@@ -1,7 +1,7 @@
 import fs from 'fs';
 import path from 'path';
 import { getValidationSummary, parseFromString } from './parser';
-import { NetworkType, TaskStatus, Upgrade } from './types';
+import { NetworkType, TaskLifecycle, TaskStatus, Upgrade } from './types';
 import { assertNoSymlinksWithinDirSync, PathValidationError } from './path-validation';
 
 let cachedRoot: string | null = null;
@@ -10,6 +10,22 @@ let cachedCatalog: ReturnType<typeof createTaskCatalog> | null = null;
 function isDirectory(dirPath: string): boolean {
   try {
     return fs.statSync(dirPath).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function isRegularDirectory(dirPath: string): boolean {
+  try {
+    return fs.lstatSync(dirPath).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function isRegularFile(filePath: string): boolean {
+  try {
+    return fs.lstatSync(filePath).isFile();
   } catch {
     return false;
   }
@@ -49,6 +65,14 @@ export function findContractDeploymentsRoot(): string {
 
 const DEFAULT_DESCRIPTION = 'Smart contract upgrade deployment';
 const MAX_STATUS_SEARCH_LINES = 20;
+const DATED_PREFIX_PATTERN = /^\d{4}-\d{2}-\d{2}-/;
+const ACTIVE_TASK_ID_PATTERN = /^\d{4}-\d{2}-\d{2}-[a-zA-Z0-9_-]+$/;
+const STANDBY_TASK_ID_PATTERN = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
+
+const TASK_LIFECYCLES: ReadonlyArray<{ lifecycle: TaskLifecycle; idPattern: RegExp }> = [
+  { lifecycle: 'active', idPattern: ACTIVE_TASK_ID_PATTERN },
+  { lifecycle: 'standby', idPattern: STANDBY_TASK_ID_PATTERN },
+];
 
 export type TaskCatalogErrorKind = 'invalid-id' | 'outside-root' | 'not-found' | 'invalid-profile';
 
@@ -75,9 +99,15 @@ function assertValidId(id: string): void {
   }
 }
 
-function taskDirs(root: string, taskId: string, network: string) {
+function resolveTaskLifecycle(taskId: string): TaskLifecycle {
+  if (ACTIVE_TASK_ID_PATTERN.test(taskId)) return 'active';
+  if (STANDBY_TASK_ID_PATTERN.test(taskId)) return 'standby';
+  throw new TaskCatalogError('invalid-id', `Invalid Task id or network: ${taskId}`);
+}
+
+function taskDirs(root: string, taskId: string, network: string, lifecycle: TaskLifecycle) {
   const evmDir = path.join(root, 'active', 'evm');
-  const taskDir = path.join(evmDir, 'tasks', taskId);
+  const taskDir = path.join(root, lifecycle, 'evm', 'tasks', taskId);
   return {
     evmDir,
     taskDir,
@@ -112,12 +142,47 @@ function isListingPathInsideRoot(root: string, filePath: string): boolean {
   }
 }
 
+function isValidProfileEntry(entry: fs.Dirent, validationsDir: string): boolean {
+  if (!entry.name.endsWith('.json')) return false;
+  if (entry.isFile()) return true;
+  if (entry.isSymbolicLink() || entry.isDirectory()) return false;
+  return isRegularFile(path.join(validationsDir, entry.name));
+}
+
+function hasValidationProfile(validationsDir: string): boolean {
+  try {
+    return fs
+      .readdirSync(validationsDir, { withFileTypes: true })
+      .some(entry => isValidProfileEntry(entry, validationsDir));
+  } catch {
+    return false;
+  }
+}
+
+function compareLexical(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/**
+ * Deterministic ordering across lifecycles and networks:
+ * standby invocations first (alphabetical A-Z), then active tasks newest-first,
+ * breaking ties by network.
+ */
+export function compareTasks(a: Upgrade, b: Upgrade): number {
+  if (a.lifecycle !== b.lifecycle) {
+    return a.lifecycle === 'standby' ? -1 : 1;
+  }
+  const idOrder =
+    a.lifecycle === 'standby' ? compareLexical(a.id, b.id) : compareLexical(b.id, a.id);
+  return idOrder !== 0 ? idOrder : compareLexical(a.network, b.network);
+}
+
 export function createTaskCatalog(root: string) {
   root = path.resolve(root);
   const checkedTaskDirs = (taskId: string, network: string) => {
-    assertValidId(taskId);
+    const lifecycle = resolveTaskLifecycle(taskId);
     assertValidId(network);
-    const dirs = taskDirs(root, taskId, network);
+    const dirs = taskDirs(root, taskId, network, lifecycle);
     for (const dir of Object.values(dirs)) {
       assertContainedPath(root, dir);
     }
@@ -143,15 +208,7 @@ export function createTaskCatalog(root: string) {
         throw error;
       }
       return entries
-        .filter(entry => {
-          if (!entry.name.endsWith('.json')) return false;
-          if (entry.isFile()) return true;
-          if (entry.isSymbolicLink() || entry.isDirectory()) return false;
-          const stat = fs.lstatSync(path.join(validationsDir, entry.name), {
-            throwIfNoEntry: false,
-          });
-          return Boolean(stat?.isFile());
-        })
+        .filter(entry => isValidProfileEntry(entry, validationsDir))
         .map(entry => entry.name.slice(0, -5))
         .sort()
         .map(name => ({
@@ -163,10 +220,10 @@ export function createTaskCatalog(root: string) {
         }));
     },
     loadProfile: (taskId: string, network: string, name: string) => {
-      assertValidId(taskId);
+      const lifecycle = resolveTaskLifecycle(taskId);
       assertValidId(network);
       assertValidId(name);
-      const { taskOriginDir } = taskDirs(root, taskId, network);
+      const { taskOriginDir } = taskDirs(root, taskId, network, lifecycle);
       const profilePath = path.join(taskOriginDir, 'validations', `${name}.json`);
       assertContainedPath(root, profilePath);
       const stat = fs.lstatSync(profilePath, { throwIfNoEntry: false });
@@ -213,7 +270,7 @@ export function defaultTaskCatalog() {
 }
 
 function formatUpgradeName(folderName: string): string {
-  const slug = folderName.replace(/^\d{4}-\d{2}-\d{2}-/, '');
+  const slug = folderName.replace(DATED_PREFIX_PATTERN, '');
   return slug
     .split('-')
     .filter(Boolean)
@@ -278,21 +335,22 @@ function parseExecutionStatus(content: string): TaskStatus | undefined {
   return isReady ? TaskStatus.ReadyToSign : TaskStatus.Pending;
 }
 
-function deriveDateFromFolder(folderName: string): string {
-  const match = folderName.match(/^(\d{4}-\d{2}-\d{2})/);
-  return match ? match[1] : folderName;
+function deriveDateFromFolder(folderName: string): string | undefined {
+  const match = folderName.match(/^(\d{4}-\d{2}-\d{2})-/);
+  return match ? match[1] : undefined;
 }
 
 function getUpgradeOption(
   contractDeploymentsPath: string,
   taskId: string,
+  lifecycle: TaskLifecycle,
   network: NetworkType
 ): Upgrade | undefined {
   const {
     evmDir: evmPath,
     taskDir: taskPath,
     taskOriginDir: networkConfigPath,
-  } = taskDirs(contractDeploymentsPath, taskId, network);
+  } = taskDirs(contractDeploymentsPath, taskId, network, lifecycle);
   const validationsPath = path.join(networkConfigPath, 'validations');
   if (
     ![taskPath, networkConfigPath, validationsPath].every(dir =>
@@ -302,27 +360,38 @@ function getUpgradeOption(
     return undefined;
   }
 
-  if (!fs.existsSync(validationsPath) || !fs.statSync(validationsPath).isDirectory()) {
+  if (!isRegularDirectory(validationsPath)) {
     return undefined;
   }
 
+  if (lifecycle === 'standby' && !hasValidationProfile(validationsPath)) {
+    return undefined;
+  }
+
+  const date = deriveDateFromFolder(taskId);
   const baseInfo: Upgrade = {
     id: taskId,
     name: formatUpgradeName(taskId),
     description: '',
-    date: deriveDateFromFolder(taskId),
+    ...(date ? { date } : {}),
+    lifecycle,
     network,
   };
 
-  const readmePath = [
-    path.join(networkConfigPath, 'README.md'),
-    path.join(taskPath, 'README.md'),
-    path.join(evmPath, 'README.md'),
-  ].find(
+  // Standby operations keep a canonical template README at taskPath; only the
+  // per-network invocation README describes the transaction being signed.
+  const readmeCandidates =
+    lifecycle === 'standby'
+      ? [path.join(networkConfigPath, 'README.md')]
+      : [
+          path.join(networkConfigPath, 'README.md'),
+          path.join(taskPath, 'README.md'),
+          path.join(evmPath, 'README.md'),
+        ];
+
+  const readmePath = readmeCandidates.find(
     filePath =>
-      isListingPathInsideRoot(contractDeploymentsPath, filePath) &&
-      fs.existsSync(filePath) &&
-      fs.statSync(filePath).isFile()
+      isListingPathInsideRoot(contractDeploymentsPath, filePath) && isRegularFile(filePath)
   );
 
   if (!readmePath) {
@@ -346,23 +415,27 @@ function getUpgradeOption(
 
 function listTasks(contractDeploymentsPath: string, network: NetworkType): Upgrade[] {
   assertValidId(network);
-  const tasksPath = path.join(contractDeploymentsPath, 'active', 'evm', 'tasks');
-  if (!isListingPathInsideRoot(contractDeploymentsPath, tasksPath)) return [];
 
-  if (!isDirectory(tasksPath)) {
-    return [];
-  }
+  const discovered = TASK_LIFECYCLES.flatMap(({ lifecycle, idPattern }) => {
+    const tasksPath = path.join(contractDeploymentsPath, lifecycle, 'evm', 'tasks');
+    if (!isListingPathInsideRoot(contractDeploymentsPath, tasksPath)) return [];
+    if (!isDirectory(tasksPath)) return [];
 
-  try {
-    return fs
-      .readdirSync(tasksPath, { withFileTypes: true })
-      .filter(dirent => dirent.isDirectory())
-      .filter(dirent => /^\d{4}-\d{2}-\d{2}-/.test(dirent.name))
-      .map(dirent => getUpgradeOption(contractDeploymentsPath, dirent.name, network))
-      .filter((option): option is Upgrade => option !== undefined)
-      .sort((a, b) => b.id.localeCompare(a.id));
-  } catch (error) {
-    console.error(`Error reading active task folders for ${network}:`, error);
-    return [];
-  }
+    try {
+      return fs
+        .readdirSync(tasksPath, { withFileTypes: true })
+        .filter(dirent => dirent.isDirectory() && idPattern.test(dirent.name))
+        .map(dirent => ({ taskId: dirent.name, lifecycle }));
+    } catch (error) {
+      console.error(`Error reading ${lifecycle} task folders for ${network}:`, error);
+      return [];
+    }
+  });
+
+  return discovered
+    .map(({ taskId, lifecycle }) =>
+      getUpgradeOption(contractDeploymentsPath, taskId, lifecycle, network)
+    )
+    .filter((option): option is Upgrade => option !== undefined)
+    .sort(compareTasks);
 }

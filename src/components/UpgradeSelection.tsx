@@ -144,7 +144,18 @@ export const UpgradeSelection: React.FC<UpgradeSelectionProps> = ({ onSelect }) 
                     >
                       {option.network}
                     </Badge>
-                    <span className="text-xs text-[var(--cds-text-tertiary)]">{option.date}</span>
+                    {option.lifecycle === 'standby' && (
+                      <Badge
+                        variant="primary"
+                        size="sm"
+                        className="uppercase tracking-wider text-[10px] font-bold"
+                      >
+                        Standby
+                      </Badge>
+                    )}
+                    <span className="text-xs text-[var(--cds-text-tertiary)]">
+                      {option.date ?? option.id}
+                    </span>
                   </div>
 
                   <h3 className="text-lg font-semibold text-[var(--cds-text-primary)] mb-2 truncate">
