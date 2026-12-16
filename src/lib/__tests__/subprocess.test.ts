@@ -3,7 +3,7 @@ import { promises as fs } from 'fs';
 import os from 'os';
 import path from 'path';
 import { isAbortError } from '../abort';
-import { CommandTimeoutError, runCommand, tailOutput } from '../subprocess';
+import { buildSubprocessEnv, CommandTimeoutError, runCommand, tailOutput } from '../subprocess';
 import { waitForFile, waitForPidFile, waitForProcessExit } from './process-helpers';
 
 describe('runCommand', () => {
@@ -321,6 +321,114 @@ describe('runCommand', () => {
       }
       await fs.rm(tempDir, { recursive: true, force: true });
     }
+  });
+
+  it('strips ambient secrets from the child environment by default while allowing explicit overrides', async () => {
+    const prevAws = process.env.AWS_SECRET_ACCESS_KEY;
+    const prevGh = process.env.GITHUB_TOKEN;
+    const prevFoundry = process.env.FOUNDRY_PROFILE;
+    process.env.AWS_SECRET_ACCESS_KEY = 'super-secret-aws-key';
+    process.env.GITHUB_TOKEN = 'ghp_super_secret_token';
+    process.env.FOUNDRY_PROFILE = 'default';
+    try {
+      const defaultRes = await runCommand({
+        command: process.execPath,
+        args: ['-e', 'process.stdout.write(JSON.stringify(process.env))'],
+        cwd: process.cwd(),
+        timeoutMs: 5000,
+      });
+      expect(defaultRes.code).toBe(0);
+      const defaultEnv = JSON.parse(defaultRes.stdout) as Record<string, string | undefined>;
+      expect(defaultEnv.AWS_SECRET_ACCESS_KEY).toBeUndefined();
+      expect(defaultEnv.GITHUB_TOKEN).toBeUndefined();
+      expect(defaultEnv.FOUNDRY_PROFILE).toBe('default');
+      expect(defaultEnv.PATH).toBe(process.env.PATH);
+
+      const overrideRes = await runCommand({
+        command: process.execPath,
+        args: ['-e', 'process.stdout.write(JSON.stringify(process.env))'],
+        cwd: process.cwd(),
+        timeoutMs: 5000,
+        env: buildSubprocessEnv({ RECORD_STATE_DIFF: 'true' }),
+      });
+      expect(overrideRes.code).toBe(0);
+      const overrideEnv = JSON.parse(overrideRes.stdout) as Record<string, string | undefined>;
+      expect(overrideEnv.AWS_SECRET_ACCESS_KEY).toBeUndefined();
+      expect(overrideEnv.GITHUB_TOKEN).toBeUndefined();
+      expect(overrideEnv.RECORD_STATE_DIFF).toBe('true');
+    } finally {
+      if (prevAws === undefined) delete process.env.AWS_SECRET_ACCESS_KEY;
+      else process.env.AWS_SECRET_ACCESS_KEY = prevAws;
+      if (prevGh === undefined) delete process.env.GITHUB_TOKEN;
+      else process.env.GITHUB_TOKEN = prevGh;
+      if (prevFoundry === undefined) delete process.env.FOUNDRY_PROFILE;
+      else process.env.FOUNDRY_PROFILE = prevFoundry;
+    }
+  });
+});
+
+describe('buildSubprocessEnv', () => {
+  it('retains allowlisted toolchain variables and strips ambient secrets', () => {
+    const sourceEnv: Record<string, string | undefined> = {
+      PATH: '/usr/bin:/bin',
+      HOME: '/home/tester',
+      USER: 'tester',
+      TMPDIR: '/tmp',
+      TERM: 'xterm-256color',
+      LANG: 'en_US.UTF-8',
+      LC_ALL: 'en_US.UTF-8',
+      XDG_CONFIG_HOME: '/home/tester/.config',
+      SSL_CERT_FILE: '/etc/ssl/cert.pem',
+      NODE_EXTRA_CA_CERTS: '/etc/ssl/extra.pem',
+      HTTP_PROXY: 'http://proxy.internal:8080',
+      HTTPS_PROXY: 'http://proxy.internal:8443',
+      NO_PROXY: '127.0.0.1,localhost',
+      MISE_DATA_DIR: '/home/tester/.local/share/mise',
+      FOUNDRY_PROFILE: 'ci',
+      AWS_SECRET_ACCESS_KEY: 'secret-aws',
+      AWS_ACCESS_KEY_ID: 'AKIAEXAMPLE',
+      GITHUB_TOKEN: 'ghp_secret',
+      ETH_PRIVATE_KEY: '0xdeadbeef',
+      SSLKEYLOGFILE: '/tmp/keys.log',
+      NPM_TOKEN: 'npm_secret',
+    };
+
+    const sanitized = buildSubprocessEnv(undefined, sourceEnv);
+    expect(sanitized).toEqual({
+      PATH: '/usr/bin:/bin',
+      HOME: '/home/tester',
+      USER: 'tester',
+      TMPDIR: '/tmp',
+      TERM: 'xterm-256color',
+      LANG: 'en_US.UTF-8',
+      LC_ALL: 'en_US.UTF-8',
+      XDG_CONFIG_HOME: '/home/tester/.config',
+      SSL_CERT_FILE: '/etc/ssl/cert.pem',
+      NODE_EXTRA_CA_CERTS: '/etc/ssl/extra.pem',
+      HTTP_PROXY: 'http://proxy.internal:8080',
+      HTTPS_PROXY: 'http://proxy.internal:8443',
+      NO_PROXY: '127.0.0.1,localhost',
+      MISE_DATA_DIR: '/home/tester/.local/share/mise',
+      FOUNDRY_PROFILE: 'ci',
+    });
+  });
+
+  it('merges explicit caller overrides and removes keys explicitly set to undefined', () => {
+    const sourceEnv: Record<string, string | undefined> = {
+      PATH: '/usr/bin',
+      TERM: 'xterm',
+      GITHUB_TOKEN: 'ghp_secret',
+    };
+
+    const env = buildSubprocessEnv(
+      { RECORD_STATE_DIFF: 'true', TERM: undefined, CUSTOM_VAR: 'value' },
+      sourceEnv
+    );
+    expect(env).toEqual({
+      PATH: '/usr/bin',
+      RECORD_STATE_DIFF: 'true',
+      CUSTOM_VAR: 'value',
+    });
   });
 });
 
