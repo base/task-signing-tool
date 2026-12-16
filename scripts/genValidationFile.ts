@@ -8,10 +8,15 @@ import {
 import { findContractDeploymentsRootFrom } from '@/lib/task-catalog';
 import { runWithShutdownSignals } from '@/lib/shutdown-signals';
 import { L2GasEstimator } from '@/lib/l2-gas-estimator';
+import { validateHttpRpcUrl } from '@/lib/rpc';
 import { writeFileSync, mkdirSync } from 'fs';
 import path from 'path';
 import { parseArgs } from 'node:util';
 import { generateDeviceCertificate } from './genTaskOriginSig';
+
+function parseStrictInt(value: string): number {
+  return /^\d+$/.test(value) ? Number.parseInt(value, 10) : Number.NaN;
+}
 
 function printUsage(): void {
   const msg = `
@@ -95,17 +100,41 @@ async function main() {
     return;
   }
 
-  if (estimateL2Gas && !l2RpcUrl) {
-    console.error('--l2-rpc-url is required when using --estimate-l2-gas');
+  try {
+    validateHttpRpcUrl(rpcUrl, 'RPC URL');
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
     process.exitCode = 1;
     return;
   }
 
+  let l2GasBuffer = 20;
+  if (estimateL2Gas) {
+    if (!l2RpcUrl) {
+      console.error('--l2-rpc-url is required when using --estimate-l2-gas');
+      process.exitCode = 1;
+      return;
+    }
+    try {
+      validateHttpRpcUrl(l2RpcUrl, 'L2 RPC URL');
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error));
+      process.exitCode = 1;
+      return;
+    }
+    l2GasBuffer = l2GasBufferFlag === undefined ? 20 : parseStrictInt(l2GasBufferFlag);
+    if (!Number.isInteger(l2GasBuffer) || l2GasBuffer < 0 || l2GasBuffer > 100) {
+      console.error('--l2-gas-buffer must be an integer between 0 and 100');
+      process.exitCode = 1;
+      return;
+    }
+  }
+
   const workdir = path.resolve(process.cwd(), workdirFlag);
 
-  const ledgerId = ledgerIdFlag ? Number.parseInt(ledgerIdFlag, 10) : 0;
+  const ledgerId = ledgerIdFlag === undefined ? 0 : parseStrictInt(ledgerIdFlag);
 
-  if (!Number.isInteger(ledgerId) || ledgerId < 0) {
+  if (!Number.isSafeInteger(ledgerId) || ledgerId < 0) {
     console.error('--ledger-id must be a non-negative integer');
     process.exitCode = 1;
     return;
@@ -134,37 +163,35 @@ async function main() {
     process.exitCode = sim.exitCode;
     return;
   }
-  const { result, forgeOutput } = sim.value;
+  const { result, forgeOutput, forgeOutputTruncated } = sim.value;
 
   // Optionally estimate L2 gas for deposit transactions
   let resultWithL2Gas = result;
   if (estimateL2Gas && l2RpcUrl) {
     console.log('\n📊 L2 Gas Estimation enabled');
 
-    const l2GasBuffer = l2GasBufferFlag ? Number.parseInt(l2GasBufferFlag, 10) : 20;
-
-    if (!Number.isInteger(l2GasBuffer) || l2GasBuffer < 0 || l2GasBuffer > 100) {
-      console.error('--l2-gas-buffer must be an integer between 0 and 100');
-      process.exitCode = 1;
-      return;
-    }
-
     try {
       const estimator = new L2GasEstimator();
 
       // Extract deposit transaction from TransactionDeposited event in forge output
-      const deposit = estimator.extractDepositFromForgeOutput(forgeOutput);
+      const deposit = estimator.extractDepositFromForgeOutput(forgeOutput, {
+        truncated: forgeOutputTruncated,
+      });
 
       if (!deposit) {
         console.error('❌ Could not extract TransactionDeposited event from forge output');
         console.log('⚠️  Continuing without L2 gas estimation');
       } else {
-        console.log(`   L2 Target: ${deposit.to}`);
-        console.log(`   L2 Value: ${deposit.value}`);
-        console.log(`   L2 Data length: ${deposit.data.length} chars`);
-
-        // Estimate L2 gas using viem
-        const gasUsed = await estimator.estimateL2Gas(l2RpcUrl, deposit);
+        // Estimate L2 gas using viem under shutdown signal handling
+        const gasEstimation = await runWithShutdownSignals(signal =>
+          estimator.estimateL2Gas(l2RpcUrl, deposit, { signal })
+        );
+        if (gasEstimation.aborted) {
+          console.error(`Aborted by ${gasEstimation.signal}`);
+          process.exitCode = gasEstimation.exitCode;
+          return;
+        }
+        const gasUsed = gasEstimation.value;
 
         const recommendedGasLimit = (gasUsed * BigInt(100 + l2GasBuffer)) / BigInt(100);
 
@@ -189,7 +216,10 @@ async function main() {
         };
       }
     } catch (error) {
-      console.error('❌ L2 gas estimation failed:', error);
+      console.error(
+        '❌ L2 gas estimation failed:',
+        error instanceof Error ? error.message : String(error)
+      );
       console.log('⚠️  Continuing without L2 gas estimation');
     }
   }

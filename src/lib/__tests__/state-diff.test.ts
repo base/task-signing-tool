@@ -17,6 +17,7 @@ import {
 import { isAbortError } from '../abort';
 import type { RunCommandResult } from '../subprocess';
 import { waitForFile } from './process-helpers';
+import { startJsonRpcServer } from './http-helpers';
 
 const slot = (n: number): Hex => `0x${n.toString(16).padStart(64, '0')}` as Hex;
 
@@ -765,6 +766,57 @@ describe('StateDiffClient.simulate locking, containment, and cleanup', () => {
     }
   });
 
+  it('rejects non-HTTP rpcUrl before running forge and without leaking URL secrets', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'state-diff-bad-rpc-'));
+    const evmDir = path.join(tmpRoot, 'evm');
+    await fs.mkdir(evmDir, { recursive: true });
+    const client = new StateDiffClient(0, tmpRoot);
+    const spy = spyRunCommand(client);
+
+    try {
+      const err = await client
+        .simulate('ws://127.0.0.1:8545/v2/secret-token', ['forge', 'script', 'A'], evmDir)
+        .catch(e => e);
+      expect(err).toBeInstanceOf(Error);
+      expect((err as Error).message).toBe('Invalid RPC URL protocol: must be http: or https:');
+      expect((err as Error).message).not.toContain('secret-token');
+      expect(spy).not.toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it.each(['', '0x0', null])(
+    'rejects malformed or non-positive eth_chainId response (%p) and cleans up stateDiff.json',
+    async badChainId => {
+      const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'state-diff-bad-chainid-'));
+      const evmDir = path.join(tmpRoot, 'evm');
+      await fs.mkdir(evmDir, { recursive: true });
+      const stateDiffFile = path.join(evmDir, 'stateDiff.json');
+      const client = new StateDiffClient(0, tmpRoot);
+      const server = await startJsonRpcServer((parsed, res) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: parsed.id, result: badChainId }));
+      });
+      const spy = spyRunCommand(client).mockImplementation(async () => {
+        await fs.writeFile(stateDiffFile, '{}');
+        return mockResult({ code: 0 });
+      });
+
+      try {
+        await expect(client.simulate(server.url, ['forge', 'script', 'A'], evmDir)).rejects.toThrow(
+          /^Invalid eth_chainId response: expected positive hex quantity$/
+        );
+        await expect(fs.access(stateDiffFile)).rejects.toThrow();
+      } finally {
+        spy.mockRestore();
+        await server.close();
+        await fs.rm(tmpRoot, { recursive: true, force: true });
+      }
+    }
+  );
+
   it('does not attempt duplicate cleanup when pre-spawn stateDiff.json removal fails', async () => {
     const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'state-diff-prespawn-fail-'));
     const evmDir = path.join(tmpRoot, 'evm');
@@ -873,27 +925,38 @@ describe('StateDiffClient.simulate locking, containment, and cleanup', () => {
         },
       ]
     );
+    const stateDiffPayload = JSON.stringify({
+      targetSafe: '0x0000000000000000000000000000000000000001',
+      dataToSign: `0x1901${'a'.repeat(64)}${'b'.repeat(64)}`,
+      stateDiff: emptyArray,
+      preimages: emptyArray,
+      overrides: emptyOverrides,
+    });
     const spy = spyRunCommand(client).mockImplementation(async () => {
-      await fs.writeFile(
-        stateDiffFile,
-        JSON.stringify({
-          targetSafe: '0x0000000000000000000000000000000000000001',
-          dataToSign: `0x1901${'a'.repeat(64)}${'b'.repeat(64)}`,
-          stateDiff: emptyArray,
-          preimages: emptyArray,
-          overrides: emptyOverrides,
-        })
-      );
+      await fs.writeFile(stateDiffFile, stateDiffPayload);
       return mockResult({ code: 0 });
     });
 
     try {
-      const { result } = await client.simulate(
+      const { result, forgeOutputTruncated } = await client.simulate(
         rpcUrl,
         ['NOTE=hello world', 'forge', 'script', 'Test', '--sig', 'run(uint256, address)'],
         evmDir
       );
       expect(result.cmd).toBe("NOTE='hello world' forge script Test --sig 'run(uint256, address)'");
+      expect(forgeOutputTruncated).toBe(false);
+
+      const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        spy.mockImplementationOnce(async () => {
+          await fs.writeFile(stateDiffFile, stateDiffPayload);
+          return mockResult({ code: 0, stdoutTruncated: true });
+        });
+        const truncatedSim = await client.simulate(rpcUrl, ['forge', 'script', 'Test'], evmDir);
+        expect(truncatedSim.forgeOutputTruncated).toBe(true);
+      } finally {
+        warnSpy.mockRestore();
+      }
     } finally {
       spy.mockRestore();
       server.closeAllConnections();
