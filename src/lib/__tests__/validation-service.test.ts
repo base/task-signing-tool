@@ -30,6 +30,14 @@ jest.unstable_mockModule('../state-diff', () => ({
   },
 }));
 
+const actualSubprocess = await import('../subprocess');
+const mockRunCommand = jest.fn<typeof actualSubprocess.runCommand>();
+
+jest.unstable_mockModule('../subprocess', () => ({
+  ...actualSubprocess,
+  runCommand: (...args: Parameters<typeof actualSubprocess.runCommand>) => mockRunCommand(...args),
+}));
+
 const actualTaskOrigin = await import('../task-origin-validate');
 const mockVerifyTarballSignature = jest.fn(actualTaskOrigin.verifyTarballSignature);
 
@@ -49,6 +57,7 @@ describe('validateUpgrade', () => {
   let fixtureRoot: string;
   let configPath: string;
   let validateUpgrade: typeof import('../validation-service').validateUpgrade;
+  let ValidationInProgressError: typeof import('../validation-service').ValidationInProgressError;
 
   beforeAll(async () => {
     fixtureRoot = await fs.realpath(
@@ -61,6 +70,14 @@ describe('validateUpgrade', () => {
         expectedDomainAndMessageHashes: hashes,
       },
     });
+    mockRunCommand.mockResolvedValue({
+      stdout: '',
+      stderr: '',
+      stdoutTruncated: false,
+      stderrTruncated: false,
+      code: 0,
+      signal: null,
+    });
     configPath = path.join(
       fixtureRoot,
       'active/evm/tasks',
@@ -72,7 +89,7 @@ describe('validateUpgrade', () => {
     await fs.mkdir(path.dirname(configPath), { recursive: true });
     process.chdir(fixtureRoot);
     resetContractDeploymentsRootCacheForTests();
-    ({ validateUpgrade } = await import('../validation-service'));
+    ({ validateUpgrade, ValidationInProgressError } = await import('../validation-service'));
   });
 
   afterAll(async () => {
@@ -100,36 +117,109 @@ describe('validateUpgrade', () => {
     expect(result).toMatchObject({ ledgerId: 7 });
   });
 
-  it('loads a standby validation profile and simulates inside the shared active/evm project', async () => {
+  it('loads a standby validation profile on mainnet, runs make deps, and simulates inside active/evm', async () => {
     mockSimulate.mockClear();
+    mockRunCommand.mockClear();
+    mockVerifyTarballSignature.mockClear();
     const standbyId = 'delay-upgrade-activation';
+    const standbyTaskDir = path.join(fixtureRoot, 'standby/evm/tasks', standbyId);
     const standbyProfilePath = path.join(
-      fixtureRoot,
-      'standby/evm/tasks',
-      standbyId,
+      standbyTaskDir,
       'config',
       NetworkType.Mainnet,
       'validations/base-signer.json'
     );
     await fs.mkdir(path.dirname(standbyProfilePath), { recursive: true });
-    await fs.writeFile(standbyProfilePath, JSON.stringify(config));
-
-    const result = await validateUpgrade({
-      upgradeId: standbyId,
-      network: NetworkType.Mainnet,
-      taskConfigFileName: 'base-signer',
-    });
-
-    expect(result).toMatchObject({ ledgerId: 7 });
-    expect(mockSimulate).toHaveBeenCalledWith(
-      config.rpcUrl,
-      ['forge', 'script', 'Test'],
-      path.join(fixtureRoot, 'active', 'evm'),
-      undefined
+    await fs.writeFile(
+      standbyProfilePath,
+      JSON.stringify({
+        ...config,
+        skipTaskOriginValidation: false,
+        taskOriginConfig: { taskCreator: { commonName: 'standby-creator@coinbase.com' } },
+      })
     );
+
+    mockVerifyTarballSignature.mockResolvedValue(undefined);
+    try {
+      const result = await validateUpgrade({
+        upgradeId: standbyId,
+        network: NetworkType.Mainnet,
+        taskConfigFileName: 'base-signer',
+      });
+
+      expect(result).toMatchObject({ ledgerId: 7 });
+      expect(mockRunCommand).toHaveBeenCalledWith({
+        command: 'make',
+        args: ['TASK_NETWORK=mainnet', 'deps'],
+        cwd: standbyTaskDir,
+        timeoutMs: 20 * 60 * 1000,
+        signal: undefined,
+      });
+      expect(mockSimulate).toHaveBeenCalledWith(
+        config.rpcUrl,
+        ['forge', 'script', 'Test'],
+        path.join(fixtureRoot, 'active', 'evm'),
+        undefined
+      );
+    } finally {
+      mockVerifyTarballSignature.mockImplementation(actualTaskOrigin.verifyTarballSignature);
+    }
   });
 
+  it('hard-rejects skipTaskOriginValidation: true on mainnet before running make deps or simulate', async () => {
+    mockSimulate.mockClear();
+    mockRunCommand.mockClear();
+    const mainnetProfilePath = path.join(
+      fixtureRoot,
+      'active/evm/tasks',
+      opts.upgradeId,
+      'config',
+      NetworkType.Mainnet,
+      'validations/signer.json'
+    );
+    await fs.mkdir(path.dirname(mainnetProfilePath), { recursive: true });
+    await fs.writeFile(mainnetProfilePath, JSON.stringify(config));
+
+    await expect(validateUpgrade({ ...opts, network: NetworkType.Mainnet })).rejects.toThrow(
+      /skipTaskOriginValidation is not allowed on mainnet/i
+    );
+    expect(mockRunCommand).not.toHaveBeenCalled();
+    expect(mockSimulate).not.toHaveBeenCalled();
+  });
+
+  it.each([NetworkType.Sepolia, NetworkType.Zeronet])(
+    'allows skipTaskOriginValidation: true on testnet %s without a hidden field',
+    async testnet => {
+      mockSimulate.mockClear();
+      mockRunCommand.mockClear();
+      const testnetProfilePath = path.join(
+        fixtureRoot,
+        'active/evm/tasks',
+        opts.upgradeId,
+        'config',
+        testnet,
+        'validations/signer.json'
+      );
+      await fs.mkdir(path.dirname(testnetProfilePath), { recursive: true });
+      await fs.writeFile(testnetProfilePath, JSON.stringify(config));
+
+      const result = await validateUpgrade({ ...opts, network: testnet });
+
+      expect(result.taskOriginValidation).toEqual({ enabled: false, results: [] });
+      expect(mockRunCommand).toHaveBeenCalledWith({
+        command: 'make',
+        args: [`TASK_NETWORK=${testnet}`, 'deps'],
+        cwd: path.join(fixtureRoot, 'active/evm/tasks', opts.upgradeId),
+        timeoutMs: 20 * 60 * 1000,
+        signal: undefined,
+      });
+      expect(mockSimulate).toHaveBeenCalledTimes(1);
+    }
+  );
+
   it('returns the loaded validation profile ledgerId when task origin signatures are missing', async () => {
+    mockSimulate.mockClear();
+    mockRunCommand.mockClear();
     await fs.writeFile(
       configPath,
       JSON.stringify({
@@ -158,10 +248,13 @@ describe('validateUpgrade', () => {
       ],
     });
     expect(result).toMatchObject({ ledgerId: 7 });
+    expect(mockRunCommand).not.toHaveBeenCalled();
+    expect(mockSimulate).not.toHaveBeenCalled();
   });
 
   it('runs state-diff simulation after all three task origin signatures pass and reuses one tarball', async () => {
     mockSimulate.mockClear();
+    mockRunCommand.mockClear();
     mockVerifyTarballSignature.mockClear();
     const beforeTmp = (await fs.readdir(os.tmpdir())).filter(name =>
       name.startsWith('task-origin-')
@@ -202,6 +295,13 @@ describe('validateUpgrade', () => {
       });
       expect(result.ledgerId).toBe(7);
       expect(mockSimulate).toHaveBeenCalledTimes(1);
+      expect(mockRunCommand).toHaveBeenCalledTimes(1);
+      expect(mockRunCommand.mock.invocationCallOrder[0]).toBeGreaterThan(
+        mockVerifyTarballSignature.mock.invocationCallOrder[2]
+      );
+      expect(mockSimulate.mock.invocationCallOrder[0]).toBeGreaterThan(
+        mockRunCommand.mock.invocationCallOrder[0]
+      );
       expect(mockVerifyTarballSignature).toHaveBeenCalledTimes(3);
       const calls = mockVerifyTarballSignature.mock.calls.map(([arg]) => arg);
       expect(calls[0].tarball).toBeInstanceOf(Buffer);
@@ -286,6 +386,7 @@ describe('validateUpgrade', () => {
 
   it('fails closed when config/<network>/ contains a symlink outside the validation profile', async () => {
     mockSimulate.mockClear();
+    mockRunCommand.mockClear();
     const symlinkOpts = { ...opts, upgradeId: '2026-01-01-symlink-in-config' };
     const networkConfigDir = path.join(
       fixtureRoot,
@@ -330,6 +431,7 @@ describe('validateUpgrade', () => {
       ],
     });
     expect(mockSimulate).not.toHaveBeenCalled();
+    expect(mockRunCommand).not.toHaveBeenCalled();
   });
 
   it('forwards AbortSignal to simulate and propagates rejections without console.error noise', async () => {
@@ -356,6 +458,7 @@ describe('validateUpgrade', () => {
 
   it('aborts early before loading or simulating when signal is already aborted', async () => {
     mockSimulate.mockClear();
+    mockRunCommand.mockClear();
     const controller = new AbortController();
     controller.abort();
 
@@ -363,6 +466,7 @@ describe('validateUpgrade', () => {
       name: 'AbortError',
     });
     expect(mockSimulate).not.toHaveBeenCalled();
+    expect(mockRunCommand).not.toHaveBeenCalled();
   });
 
   it('parses quoted forge script arguments before passing them to simulate', async () => {
@@ -410,5 +514,87 @@ describe('validateUpgrade', () => {
       message: expect.stringMatching(/--ffi/),
     });
     expect(mockSimulate).not.toHaveBeenCalled();
+  });
+
+  it('forwards AbortSignal to make deps and stops before simulate on abort', async () => {
+    mockSimulate.mockClear();
+    mockRunCommand.mockClear();
+    await fs.writeFile(configPath, JSON.stringify(config));
+    const controller = new AbortController();
+    const abortErr = new Error('Command "make" was aborted.');
+    abortErr.name = 'AbortError';
+    mockRunCommand.mockRejectedValueOnce(abortErr);
+
+    await expect(validateUpgrade({ ...opts, signal: controller.signal })).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    expect(mockRunCommand).toHaveBeenCalledWith(
+      expect.objectContaining({ command: 'make', signal: controller.signal })
+    );
+    expect(mockSimulate).not.toHaveBeenCalled();
+  });
+
+  it('reports friendly errors for make deps timeout, ENOENT, and non-zero exit code', async () => {
+    mockSimulate.mockClear();
+    await fs.writeFile(configPath, JSON.stringify(config));
+
+    mockRunCommand.mockRejectedValueOnce(
+      new actualSubprocess.CommandTimeoutError('Command "make" timed out after 1200000ms.')
+    );
+    await expect(validateUpgrade(opts)).rejects.toThrow(/Dependency installation timed out/);
+
+    const enoent = Object.assign(new Error('spawn make ENOENT'), { code: 'ENOENT' });
+    mockRunCommand.mockRejectedValueOnce(
+      new Error('Failed to start "make": spawn make ENOENT', { cause: enoent })
+    );
+    await expect(validateUpgrade(opts)).rejects.toThrow(/make command not found/);
+
+    mockRunCommand.mockResolvedValueOnce({
+      stdout: 'building...',
+      stderr: 'missing target',
+      stdoutTruncated: false,
+      stderrTruncated: false,
+      code: 2,
+      signal: null,
+    });
+    await expect(validateUpgrade(opts)).rejects.toThrow(
+      /make deps failed with exit code 2[\s\S]*missing target/
+    );
+    expect(mockSimulate).not.toHaveBeenCalled();
+  });
+
+  it('rejects concurrent validateUpgrade calls in the same repository and releases the lock after completion', async () => {
+    mockSimulate.mockClear();
+    mockRunCommand.mockClear();
+    await fs.writeFile(configPath, JSON.stringify(config));
+    let releaseDeps!: () => void;
+    let depsStarted!: () => void;
+    const startedPromise = new Promise<void>(resolve => {
+      depsStarted = resolve;
+    });
+    mockRunCommand.mockImplementationOnce(
+      () =>
+        new Promise(resolve => {
+          depsStarted();
+          releaseDeps = () =>
+            resolve({
+              stdout: '',
+              stderr: '',
+              stdoutTruncated: false,
+              stderrTruncated: false,
+              code: 0,
+              signal: null,
+            });
+        })
+    );
+
+    const first = validateUpgrade(opts);
+    await startedPromise;
+
+    await expect(validateUpgrade(opts)).rejects.toBeInstanceOf(ValidationInProgressError);
+
+    releaseDeps();
+    await expect(first).resolves.toMatchObject({ ledgerId: 7 });
+    await expect(validateUpgrade(opts)).resolves.toMatchObject({ ledgerId: 7 });
   });
 });

@@ -2,7 +2,7 @@ import { useCallback, useRef, useState } from 'react';
 
 import { ValidationData } from '@/lib/types';
 
-type RunnerStatus = 'idle' | 'installing-deps' | 'running' | 'success' | 'error';
+type RunnerStatus = 'idle' | 'running' | 'success' | 'error';
 
 interface ValidationRunnerParams {
   network: string;
@@ -28,11 +28,6 @@ const toErrorState = (message: string): ValidationRunnerState => ({
   result: null,
 });
 
-type InstallDepsResponse = {
-  success: boolean;
-  error?: string;
-};
-
 type ValidateResponse = {
   success: boolean;
   error?: string;
@@ -54,7 +49,6 @@ const postJson = async <T>(url: string, payload: unknown): Promise<T> => {
 interface UseValidationRunnerReturn extends ValidationRunnerState {
   runValidation: () => Promise<ValidationData | null>;
   isLoading: boolean;
-  isInstallingDeps: boolean;
 }
 
 export const useValidationRunner = ({
@@ -74,37 +68,16 @@ export const useValidationRunner = ({
     const networkSlug = network.toLowerCase();
 
     setState({
-      status: 'installing-deps',
+      status: 'running',
       error: null,
       result: null,
     });
 
     try {
-      console.log(`🔍 Checking dependencies for ${networkSlug}/${upgradeId}`);
-      const depsResult = await postJson<InstallDepsResponse>('/api/install-deps', {
-        network: networkSlug,
-        upgradeId,
-      });
-
-      if (!depsResult.success) {
-        setState(
-          toErrorState(`install-deps failed: ${depsResult.error ?? 'Unknown error occurred'}`)
-        );
-        return null;
-      }
-
-      console.log(`✅ Dependencies installed successfully for ${networkSlug}/${upgradeId}`);
-
       console.log('Running validation with options:', {
         upgradeId,
         network,
         userType,
-      });
-
-      setState({
-        status: 'running',
-        error: null,
-        result: null,
       });
 
       const validationResult = await postJson<ValidateResponse>('/api/validate', {
@@ -150,7 +123,6 @@ export const useValidationRunner = ({
   return {
     ...state,
     runValidation,
-    isLoading: state.status === 'installing-deps' || state.status === 'running',
-    isInstallingDeps: state.status === 'installing-deps',
+    isLoading: state.status === 'running',
   };
 };

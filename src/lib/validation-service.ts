@@ -1,10 +1,12 @@
 import path from 'path';
+import { promises as fs } from 'fs';
 import { TASK_ORIGIN_COMMON_NAMES, TASK_ORIGIN_SIGNATURE_FILE_NAMES } from './constants';
 import { defaultTaskCatalog } from './task-catalog';
 import type { SafeTxTypedData } from './safe-typed-data';
 import { parseForgeCommand } from './forge-command';
 import { StateDiffClient } from './state-diff';
 import { createAbortError } from './abort';
+import { CommandTimeoutError, runCommand, tailOutput } from './subprocess';
 import { buildDeterministicTarballBuffer, verifyTarballSignature } from './task-origin-validate';
 import {
   BalanceChange,
@@ -20,6 +22,30 @@ import {
   TaskOriginValidation,
 } from './types/index';
 import { TASK_ORIGIN_ROLE_LABELS } from './validation-results-utils';
+
+const INSTALL_DEPS_TIMEOUT_MS = 20 * 60 * 1000;
+
+const activeValidationsKey = Symbol.for('task-signing-tool.activeValidations');
+const activeValidations: Set<string> = ((globalThis as Record<symbol, Set<string> | undefined>)[
+  activeValidationsKey
+] ??= new Set());
+
+const validationInProgressSymbol = Symbol.for('task-signing-tool.ValidationInProgressError');
+
+export class ValidationInProgressError extends Error {
+  readonly [validationInProgressSymbol] = true;
+
+  constructor() {
+    super('A validation is already in progress for this repository');
+    this.name = 'ValidationInProgressError';
+  }
+
+  static [Symbol.hasInstance](instance: unknown): boolean {
+    return (
+      typeof instance === 'object' && instance !== null && validationInProgressSymbol in instance
+    );
+  }
+}
 
 export type ValidationServiceOpts = {
   upgradeId: string;
@@ -40,6 +66,66 @@ function getExpectedData(parsedConfig: TaskConfig): {
     balanceChanges: parsedConfig.balanceChanges ?? [],
     domainAndMessageHashes: parsedConfig.expectedDomainAndMessageHashes,
   };
+}
+
+async function installDependencies(
+  taskDir: string,
+  network: NetworkType,
+  signal?: AbortSignal
+): Promise<void> {
+  if (signal?.aborted) {
+    throw createAbortError('ValidationService::installDependencies: validation was aborted.');
+  }
+
+  console.log(`Installing dependencies for ${network} (cwd: ${taskDir})`);
+
+  let result;
+  try {
+    // A task that holds several network configurations resolves its per-network
+    // .env, and any network-specific dependency steps, from TASK_NETWORK, and
+    // refuses to run without it.
+    result = await runCommand({
+      command: 'make',
+      args: [`TASK_NETWORK=${network}`, 'deps'],
+      cwd: taskDir,
+      timeoutMs: INSTALL_DEPS_TIMEOUT_MS,
+      signal,
+    });
+  } catch (error) {
+    if (error instanceof CommandTimeoutError) {
+      throw new Error(
+        'Dependency installation timed out (20 minutes). This upgrade may require manual setup.',
+        { cause: error }
+      );
+    }
+    if (
+      error instanceof Error &&
+      ((error.cause as NodeJS.ErrnoException | undefined)?.code === 'ENOENT' ||
+        error.message.includes('ENOENT'))
+    ) {
+      throw new Error('make command not found. Please ensure make is installed on the system.', {
+        cause: error,
+      });
+    }
+    throw error;
+  }
+
+  if (result.code !== 0) {
+    const reason = result.signal
+      ? `terminated by signal ${result.signal}`
+      : `failed with exit code ${result.code}`;
+    const details = [
+      result.stdout ? `\nStdout: ${tailOutput(result.stdout)}` : '',
+      result.stderr ? `\nStderr: ${tailOutput(result.stderr)}` : '',
+    ].join('');
+    throw new Error(`make deps ${reason}.${details}`);
+  }
+
+  if (signal?.aborted) {
+    throw createAbortError('ValidationService::installDependencies: validation was aborted.');
+  }
+
+  console.log(`Dependencies installed for ${network}`);
 }
 
 async function runStateDiffSimulation(
@@ -187,24 +273,34 @@ export async function validateUpgrade(opts: ValidationServiceOpts): Promise<Vali
 
   const catalog = defaultTaskCatalog();
   const cfg = catalog.loadProfile(opts.upgradeId, opts.network, opts.taskConfigFileName);
-  const { evmDir, taskOriginDir, signaturesDir } = catalog.taskDirs(opts.upgradeId, opts.network);
+  const { evmDir, taskDir, taskOriginDir, signaturesDir } = catalog.taskDirs(
+    opts.upgradeId,
+    opts.network
+  );
   const stateDiffClient = new StateDiffClient(0, catalog.root);
 
   // Determine task origin validation state
   let taskOriginValidation: TaskOriginValidation;
   if (cfg.skipTaskOriginValidation === true) {
+    if (opts.network === NetworkType.Mainnet) {
+      throw new Error(
+        'ValidationService::validateUpgrade: skipTaskOriginValidation is not allowed on mainnet. ' +
+          'Task origin validation is required on mainnet.'
+      );
+    }
     console.log(
       '⚠️ Task origin validation is explicitly skipped in config (acceptable for testnet)'
     );
     taskOriginValidation = {
       enabled: false,
       results: [],
-      hidden: cfg.hideTaskOriginSkippedPage === true,
     };
   } else if (!cfg.taskOriginConfig) {
     throw new Error(
-      'ValidationService::validateUpgrade: taskOriginConfig is required when task origin validation is enabled. ' +
-        'Set skipTaskOriginValidation: true to disable validation (acceptable for testnet environments).'
+      'ValidationService::validateUpgrade: taskOriginConfig is required when task origin validation is enabled.' +
+        (opts.network === NetworkType.Mainnet
+          ? ''
+          : ' Set skipTaskOriginValidation: true to disable validation (acceptable for testnet environments).')
     );
   } else {
     console.log('🔐 Running task origin validation (must pass before simulation)...');
@@ -235,14 +331,32 @@ export async function validateUpgrade(opts: ValidationServiceOpts): Promise<Vali
     };
   }
 
-  // Run the task simulation
-  const expected = getExpectedData(cfg);
-  const actual = await runStateDiffSimulation(evmDir, cfg, stateDiffClient, opts.signal);
+  if (opts.signal?.aborted) {
+    throw createAbortError('ValidationService::validateUpgrade: validation was aborted.');
+  }
 
-  return {
-    ledgerId: cfg.ledgerId,
-    expected,
-    actual,
-    taskOriginValidation,
-  };
+  const lockKey = await fs.realpath(catalog.root);
+  if (opts.signal?.aborted) {
+    throw createAbortError('ValidationService::validateUpgrade: validation was aborted.');
+  }
+  if (activeValidations.has(lockKey)) {
+    throw new ValidationInProgressError();
+  }
+  activeValidations.add(lockKey);
+  try {
+    await installDependencies(taskDir, opts.network, opts.signal);
+
+    // Run the task simulation
+    const expected = getExpectedData(cfg);
+    const actual = await runStateDiffSimulation(evmDir, cfg, stateDiffClient, opts.signal);
+
+    return {
+      ledgerId: cfg.ledgerId,
+      expected,
+      actual,
+      taskOriginValidation,
+    };
+  } finally {
+    activeValidations.delete(lockKey);
+  }
 }
