@@ -1,5 +1,5 @@
 import { Upgrade } from '@/lib/types';
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { MarkdownText } from './MarkdownText';
 import { Card } from './ui/Card';
 import { Badge } from './ui/Badge';
@@ -10,47 +10,52 @@ interface UpgradeSelectionProps {
 }
 
 export const UpgradeSelection: React.FC<UpgradeSelectionProps> = ({ onSelect }) => {
-  const [upgradeOptions, setUpgradeOptions] = useState<Upgrade[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [requestId, setRequestId] = useState(0);
+  const [fetchState, setFetchState] = useState<{
+    requestId: number;
+    upgrades: Upgrade[];
+    error: string | null;
+  } | null>(null);
   const [expandedCards, setExpandedCards] = useState<Record<string, boolean>>({});
-  const abortControllerRef = useRef<AbortController | null>(null);
 
-  const fetchUpgrades = useCallback(async () => {
-    abortControllerRef.current?.abort();
-    const controller = new AbortController();
-    abortControllerRef.current = controller;
-
-    setLoading(true);
-    setError(null);
-
-    try {
-      const response = await fetch(`/api/upgrades?readyToSign=true`, {
-        signal: controller.signal,
-      });
-
-      if (!response.ok) {
-        throw new Error(`API response not ok: ${response.status} ${response.statusText}`);
-      }
-
-      const upgrades: Upgrade[] = await response.json();
-      setUpgradeOptions(upgrades);
-    } catch (err) {
-      if ((err as Error)?.name === 'AbortError') return;
-      const message = err instanceof Error ? err.message : String(err);
-      setError(`Failed to load upgrades: ${message}`);
-      console.error('Error fetching upgrades:', err);
-    } finally {
-      if (!controller.signal.aborted) {
-        setLoading(false);
-      }
-    }
-  }, []);
+  const isCurrentResult = fetchState?.requestId === requestId;
+  const loading = !isCurrentResult;
+  const upgradeOptions = isCurrentResult ? fetchState.upgrades : [];
+  const error = isCurrentResult ? fetchState.error : null;
 
   useEffect(() => {
+    const controller = new AbortController();
+
+    const fetchUpgrades = async () => {
+      try {
+        const response = await fetch(`/api/upgrades?readyToSign=true`, {
+          signal: controller.signal,
+        });
+
+        if (!response.ok) {
+          throw new Error(`API response not ok: ${response.status} ${response.statusText}`);
+        }
+
+        const upgrades: Upgrade[] = await response.json();
+        if (controller.signal.aborted) return;
+
+        setFetchState({ requestId, upgrades, error: null });
+      } catch (err) {
+        if (controller.signal.aborted || (err as Error)?.name === 'AbortError') return;
+        const message = err instanceof Error ? err.message : String(err);
+        setFetchState({
+          requestId,
+          upgrades: [],
+          error: `Failed to load upgrades: ${message}`,
+        });
+        console.error('Error fetching upgrades:', err);
+      }
+    };
+
     fetchUpgrades();
-    return () => abortControllerRef.current?.abort();
-  }, [fetchUpgrades]);
+
+    return () => controller.abort();
+  }, [requestId]);
 
   if (loading) {
     return (
@@ -83,7 +88,8 @@ export const UpgradeSelection: React.FC<UpgradeSelectionProps> = ({ onSelect }) 
         </div>
         <p className="mb-4 text-sm font-medium text-[var(--cds-text-primary)]">{error}</p>
         <button
-          onClick={fetchUpgrades}
+          type="button"
+          onClick={() => setRequestId(id => id + 1)}
           className="text-sm font-semibold text-[var(--cds-primary)] hover:underline focus:outline-none focus-visible:underline cursor-pointer"
         >
           Try again
@@ -131,8 +137,7 @@ export const UpgradeSelection: React.FC<UpgradeSelectionProps> = ({ onSelect }) 
             <Card
               key={optionKey}
               interactive
-              onClick={() => onSelect(option)}
-              className="relative group"
+              className="relative group has-[[data-card-action]:focus-visible]:ring-2 has-[[data-card-action]:focus-visible]:ring-[var(--cds-primary)] has-[[data-card-action]:focus-visible]:ring-offset-2"
             >
               <div className="flex items-start justify-between gap-6">
                 <div className="flex-1 min-w-0">
@@ -158,12 +163,19 @@ export const UpgradeSelection: React.FC<UpgradeSelectionProps> = ({ onSelect }) 
                     </span>
                   </div>
 
-                  <h3 className="text-lg font-semibold text-[var(--cds-text-primary)] mb-2 truncate">
-                    {option.name}
+                  <h3 className="text-lg font-semibold text-[var(--cds-text-primary)] mb-2">
+                    <button
+                      type="button"
+                      data-card-action
+                      onClick={() => onSelect(option)}
+                      className="block w-full text-left cursor-pointer focus:outline-none after:absolute after:inset-0"
+                    >
+                      <span className="block truncate">{option.name}</span>
+                    </button>
                   </h3>
 
                   <div
-                    className={`text-sm text-[var(--cds-text-secondary)] ${
+                    className={`text-sm text-[var(--cds-text-secondary)] [&_a]:relative [&_a]:z-10 ${
                       !isExpanded ? 'line-clamp-2' : ''
                     }`}
                   >
@@ -172,11 +184,12 @@ export const UpgradeSelection: React.FC<UpgradeSelectionProps> = ({ onSelect }) 
 
                   {option.description.length > 150 && (
                     <button
-                      onClick={e => {
-                        e.stopPropagation();
+                      type="button"
+                      aria-expanded={isExpanded}
+                      onClick={() => {
                         setExpandedCards(prev => ({ ...prev, [optionKey]: !isExpanded }));
                       }}
-                      className="mt-2 text-xs font-medium text-[var(--cds-primary)] hover:text-[var(--cds-primary-hover)] focus:outline-none focus-visible:underline cursor-pointer"
+                      className="relative z-10 mt-2 text-xs font-medium text-[var(--cds-primary)] hover:text-[var(--cds-primary-hover)] focus:outline-none focus-visible:underline cursor-pointer"
                     >
                       {isExpanded ? 'Show less' : 'Show more'}
                     </button>

@@ -15,58 +15,66 @@ interface UserSelectionProps {
 }
 
 export function UserSelection({ network, upgradeId, onSelect }: UserSelectionProps) {
-  const [availableUsers, setAvailableUsers] = useState<ConfigOption[]>([]);
-  const [selectedUser, setSelectedUser] = useState<ConfigOption | null>(null);
-  const [loadingUsers, setLoadingUsers] = useState(false);
-  const [error, setError] = useState<string>('');
+  const requestKey =
+    network && upgradeId ? JSON.stringify([network.toLowerCase(), upgradeId]) : null;
+  const [fetchState, setFetchState] = useState<{
+    key: string;
+    users: ConfigOption[];
+    error: string;
+  } | null>(null);
+  const [selection, setSelection] = useState<{ key: string; user: ConfigOption } | null>(null);
+
+  const isCurrentResult = requestKey !== null && fetchState?.key === requestKey;
+  const loadingUsers = requestKey !== null && !isCurrentResult;
+  const availableUsers = isCurrentResult ? fetchState.users : [];
+  const error = isCurrentResult ? fetchState.error : '';
+  const selectedUser = requestKey !== null && selection?.key === requestKey ? selection.user : null;
 
   useEffect(() => {
-    setAvailableUsers([]);
-    setSelectedUser(null);
-    setError('');
+    if (!requestKey) return;
 
-    if (!network || !upgradeId) {
-      setLoadingUsers(false);
-      return;
-    }
-
-    let isActive = true;
-    setLoadingUsers(true);
+    const controller = new AbortController();
 
     const fetchAvailableUsers = async () => {
       try {
-        const response = await fetch(
-          `/api/upgrade-config?network=${network.toLowerCase()}&upgradeId=${upgradeId}`
-        );
+        const params = new URLSearchParams({
+          network: network.toLowerCase(),
+          upgradeId,
+        });
+        const response = await fetch(`/api/upgrade-config?${params.toString()}`, {
+          signal: controller.signal,
+        });
         if (!response.ok) {
           const message = await response.text();
           throw new Error(message || response.statusText);
         }
         const { configOptions } = await response.json();
 
-        if (!isActive) return;
+        if (controller.signal.aborted) return;
 
-        setAvailableUsers(configOptions);
-        setError('');
+        setFetchState({
+          key: requestKey,
+          users: configOptions,
+          error: '',
+        });
       } catch (err) {
-        if (!isActive) return;
+        if (controller.signal.aborted || (err as Error)?.name === 'AbortError') return;
         const message = err instanceof Error ? err.message : String(err);
         console.error('Failed to fetch upgrade config:', err);
-        setError(`Failed to fetch upgrade config: ${message}`);
-        setAvailableUsers([]);
-      } finally {
-        if (isActive) {
-          setLoadingUsers(false);
-        }
+        setFetchState({
+          key: requestKey,
+          users: [],
+          error: `Failed to fetch upgrade config: ${message}`,
+        });
       }
     };
 
     fetchAvailableUsers();
 
     return () => {
-      isActive = false;
+      controller.abort();
     };
-  }, [network, upgradeId]);
+  }, [network, upgradeId, requestKey]);
 
   return (
     <div className="w-full animate-fade-in">
@@ -101,7 +109,12 @@ export function UserSelection({ network, upgradeId, onSelect }: UserSelectionPro
                   key={option.name}
                   interactive
                   selected={isSelected}
-                  onClick={() => setSelectedUser(option)}
+                  aria-pressed={isSelected}
+                  onClick={() => {
+                    if (requestKey) {
+                      setSelection({ key: requestKey, user: option });
+                    }
+                  }}
                   className="flex items-center justify-between"
                 >
                   <div className="flex items-center gap-4">
