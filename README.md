@@ -28,7 +28,7 @@ git clone https://github.com/base/task-signing-tool.git
 
 ### Expected Directory Layout
 
-Place this repository at the root of your task repository. Tasks live under `active/evm/tasks/`, each a date-prefixed folder (`YYYY-MM-DD-task-name`) holding a per-network `config/<network>/` directory (Foundry project + validation configs) and a per-network `signatures/<network>/` directory.
+Place this repository at the root of your task repository. Active tasks live under `active/evm/tasks/<YYYY-MM-DD-slug>/` and reusable standby invocations live under `standby/evm/tasks/<operation>/`, each holding per-network `config/<network>/` (validation configs and signer README) and `signatures/<network>/` directories, while sharing the `active/evm` Foundry project.
 
 ```12:40:root-of-your-task-repo
 contract-deployments/             # your task repo root (example)
@@ -64,7 +64,7 @@ contract-deployments/             # your task repo root (example)
 Key requirements and notes:
 
 - **Networks**: Supported networks are listed in `src/lib/constants.ts` and currently include `mainnet`, `sepolia`, `sepolia-alpha`, and `zeronet`.
-- **Task folder naming**: Task directories must begin with a date prefix, `YYYY-MM-DD-`, for example `2025-06-04-upgrade-foo`. The UI lists only folders matching that pattern.
+- **Task folder naming**: Active task directories must match `YYYY-MM-DD-<slug>` (e.g. `2025-06-04-upgrade-foo`). Standby operations under `standby/evm/tasks/` use dateless lowercase kebab-case names (e.g. `delay-upgrade-activation`) and are listed only when `config/<network>/validations/` contains at least one regular `.json` validation profile.
 - **Validation configs**: For each task, place config files under `validations/` named by user type in kebab-case plus `.json`:
   - "Base SC" → `base-sc.json`
   - "Coinbase" → `coinbase.json`
@@ -75,7 +75,7 @@ Key requirements and notes:
 
 ### Task README structure
 
-When present, each task's `README.md` is parsed to populate the UI. Place it at `active/evm/tasks/<YYYY-MM-DD-slug>/config/<network>/README.md` and follow these rules:
+When present, each task's `README.md` is parsed to populate the UI. Place it at `active/evm/tasks/<YYYY-MM-DD-slug>/config/<network>/README.md` (or `standby/evm/tasks/<operation>/config/<network>/README.md` for standby invocations, which never fall back to the canonical operation README) and follow these rules:
 
 - **Status line (required for status display)**: Include a line containing `Status:` within the first 20 lines. Recognized values are `PENDING`, `READY TO SIGN`, and `EXECUTED` (case-insensitive). If `EXECUTED` is not present and `READY TO SIGN` is not present, the status is treated as `PENDING`.
 
@@ -113,7 +113,7 @@ Multisig proposal prepared; awaiting signatures from designated signers.
 
 ### Validation file structure
 
-Validation configs live under each task directory at `active/evm/tasks/<YYYY-MM-DD-slug>/config/<network>/validations/` and are selected by user type:
+Validation configs live under each task directory at `active/evm/tasks/<YYYY-MM-DD-slug>/config/<network>/validations/` or `standby/evm/tasks/<operation>/config/<network>/validations/` and are selected by user type:
 
 - `base-sc.json` for **Base SC**
 - `coinbase.json` for **Coinbase**

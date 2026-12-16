@@ -100,6 +100,35 @@ describe('validateUpgrade', () => {
     expect(result).toMatchObject({ ledgerId: 7 });
   });
 
+  it('loads a standby validation profile and simulates inside the shared active/evm project', async () => {
+    mockSimulate.mockClear();
+    const standbyId = 'delay-upgrade-activation';
+    const standbyProfilePath = path.join(
+      fixtureRoot,
+      'standby/evm/tasks',
+      standbyId,
+      'config',
+      NetworkType.Mainnet,
+      'validations/base-signer.json'
+    );
+    await fs.mkdir(path.dirname(standbyProfilePath), { recursive: true });
+    await fs.writeFile(standbyProfilePath, JSON.stringify(config));
+
+    const result = await validateUpgrade({
+      upgradeId: standbyId,
+      network: NetworkType.Mainnet,
+      taskConfigFileName: 'base-signer',
+    });
+
+    expect(result).toMatchObject({ ledgerId: 7 });
+    expect(mockSimulate).toHaveBeenCalledWith(
+      config.rpcUrl,
+      ['forge', 'script', 'Test'],
+      path.join(fixtureRoot, 'active', 'evm'),
+      undefined
+    );
+  });
+
   it('returns the loaded validation profile ledgerId when task origin signatures are missing', async () => {
     await fs.writeFile(
       configPath,

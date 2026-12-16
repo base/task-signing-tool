@@ -4,12 +4,13 @@ import path from 'path';
 import { jest, describe, it, expect, beforeEach, afterEach } from '@jest/globals';
 import { NextRequest } from 'next/server';
 import { NetworkType, TaskStatus } from '@/lib/types';
-import { createTaskCatalog } from '@/lib/task-catalog';
+import * as taskCatalog from '@/lib/task-catalog';
 
 let fixtureRoot: string;
 
 jest.unstable_mockModule('@/lib/task-catalog', () => ({
-  defaultTaskCatalog: () => createTaskCatalog(fixtureRoot),
+  ...taskCatalog,
+  defaultTaskCatalog: () => taskCatalog.createTaskCatalog(fixtureRoot),
 }));
 
 const { GET } = await import('../route');
@@ -31,6 +32,21 @@ async function makeTask(id: string, network: NetworkType, name: string, status?:
   );
 }
 
+async function makeStandbyTask(
+  id: string,
+  network: NetworkType,
+  name: string,
+  status?: TaskStatus
+) {
+  const configDir = path.join(fixtureRoot, 'standby', 'evm', 'tasks', id, 'config', network);
+  await fs.mkdir(path.join(configDir, 'validations'), { recursive: true });
+  await fs.writeFile(path.join(configDir, 'validations', 'base-signer.json'), '{}');
+  await fs.writeFile(
+    path.join(configDir, 'README.md'),
+    `# ${name}\n\n${status ? `Status: ${status}\n\n` : ''}Description for ${name}.`
+  );
+}
+
 describe('GET /api/upgrades', () => {
   beforeEach(async () => {
     fixtureRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'task-route-'));
@@ -47,18 +63,61 @@ describe('GET /api/upgrades', () => {
     expect(await res.json()).toEqual({ error: 'Missing required parameter: readyToSign' });
   });
 
-  it('sorts aggregated ready-to-sign tasks newest-first across networks', async () => {
+  it('sorts standby invocations A-Z before active tasks newest-first across networks', async () => {
     await makeTask('2025-01-01-upgrade-old', NetworkType.Mainnet, 'Old', TaskStatus.ReadyToSign);
     await makeTask('2025-12-31-upgrade-new', NetworkType.Zeronet, 'New', TaskStatus.ReadyToSign);
+    await makeStandbyTask(
+      'update-verifier-hashes',
+      NetworkType.Mainnet,
+      'Rotate Verifiers',
+      TaskStatus.ReadyToSign
+    );
+    await makeStandbyTask(
+      'delay-upgrade-activation',
+      NetworkType.Sepolia,
+      'Delay Sepolia',
+      TaskStatus.ReadyToSign
+    );
+    await makeStandbyTask(
+      'delay-upgrade-activation',
+      NetworkType.Mainnet,
+      'Delay Mainnet',
+      TaskStatus.ReadyToSign
+    );
 
     const res = GET(createRequest({ readyToSign: 'true' }));
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual([
       {
+        id: 'delay-upgrade-activation',
+        name: 'Delay Mainnet',
+        description: 'Description for Delay Mainnet.',
+        lifecycle: 'standby',
+        network: NetworkType.Mainnet,
+        status: TaskStatus.ReadyToSign,
+      },
+      {
+        id: 'delay-upgrade-activation',
+        name: 'Delay Sepolia',
+        description: 'Description for Delay Sepolia.',
+        lifecycle: 'standby',
+        network: NetworkType.Sepolia,
+        status: TaskStatus.ReadyToSign,
+      },
+      {
+        id: 'update-verifier-hashes',
+        name: 'Rotate Verifiers',
+        description: 'Description for Rotate Verifiers.',
+        lifecycle: 'standby',
+        network: NetworkType.Mainnet,
+        status: TaskStatus.ReadyToSign,
+      },
+      {
         id: '2025-12-31-upgrade-new',
         name: 'New',
         description: 'Description for New.',
         date: '2025-12-31',
+        lifecycle: 'active',
         network: NetworkType.Zeronet,
         status: TaskStatus.ReadyToSign,
       },
@@ -67,6 +126,7 @@ describe('GET /api/upgrades', () => {
         name: 'Old',
         description: 'Description for Old.',
         date: '2025-01-01',
+        lifecycle: 'active',
         network: NetworkType.Mainnet,
         status: TaskStatus.ReadyToSign,
       },
@@ -102,6 +162,7 @@ describe('GET /api/upgrades', () => {
         name: 'Ready',
         description: 'Description for Ready.',
         date: '2025-08-01',
+        lifecycle: 'active',
         network: NetworkType.Mainnet,
         status: TaskStatus.ReadyToSign,
       },

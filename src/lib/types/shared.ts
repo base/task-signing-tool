@@ -11,11 +11,14 @@ export enum TaskStatus {
   Pending = 'PENDING',
 }
 
+export type TaskLifecycle = 'active' | 'standby';
+
 export interface Upgrade {
   id: string;
   name: string;
   description: string;
-  date: string;
+  date?: string;
+  lifecycle: TaskLifecycle;
   network: NetworkType;
   status?: TaskStatus;
 }
