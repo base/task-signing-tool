@@ -1,8 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from '@jest/globals';
 import http from 'http';
+import util from 'node:util';
 import { Address, encodePacked, Hex } from 'viem';
 import { isAbortError } from '../abort';
-import { DEFAULT_RPC_TIMEOUT_MS, DepositTransaction, L2GasEstimator } from '../l2-gas-estimator';
+import {
+  DEFAULT_RPC_TIMEOUT_MS,
+  DepositTransaction,
+  L2GasEstimator,
+  MAX_RPC_TIMEOUT_MS,
+  validateL2RpcUrl,
+} from '../l2-gas-estimator';
 
 const FROM_ADDR = '0x1111111111111111111111111111111111111111' as Address;
 const TO_ADDR = '0x2222222222222222222222222222222222222222' as Address;
@@ -64,6 +71,27 @@ async function startTestServer(
   };
 }
 
+type JsonRpcPayload = {
+  id: number;
+  method: string;
+  params: unknown[];
+};
+
+async function startJsonRpcServer(
+  handler: (payload: JsonRpcPayload, res: http.ServerResponse) => void
+): Promise<{ url: string; close: () => Promise<void> }> {
+  return startTestServer((req, res) => {
+    let body = '';
+    req.on('data', chunk => {
+      body += chunk;
+    });
+    req.on('end', () => {
+      const parsed = JSON.parse(body) as JsonRpcPayload;
+      handler(parsed, res);
+    });
+  });
+}
+
 describe('L2GasEstimator', () => {
   let warnSpy: ReturnType<typeof jest.spyOn>;
   let logSpy: ReturnType<typeof jest.spyOn>;
@@ -87,12 +115,38 @@ describe('L2GasEstimator', () => {
       expect(() => new L2GasEstimator()).not.toThrow();
     });
 
-    it.each([0, -1, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY])(
-      'rejects invalid constructor timeoutMs (%s)',
-      timeoutMs => {
-        expect(() => new L2GasEstimator({ timeoutMs })).toThrow(RangeError);
-      }
-    );
+    it.each([
+      0,
+      -1,
+      0.5,
+      1.5,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      MAX_RPC_TIMEOUT_MS + 1,
+    ])('rejects invalid constructor timeoutMs (%s)', timeoutMs => {
+      expect(() => new L2GasEstimator({ timeoutMs })).toThrow(RangeError);
+    });
+  });
+
+  describe('validateL2RpcUrl', () => {
+    it('accepts http and https URLs and returns a parsed URL', () => {
+      expect(validateL2RpcUrl('http://127.0.0.1:8545/v2/key').origin).toBe('http://127.0.0.1:8545');
+      expect(validateL2RpcUrl('https://base-mainnet.example/v2/key?token=abc').origin).toBe(
+        'https://base-mainnet.example'
+      );
+    });
+
+    it('rejects malformed URLs and non-HTTP protocols without echoing input or parsed scheme', () => {
+      expect(() => validateL2RpcUrl('')).toThrow(/^Invalid L2 RPC URL$/);
+      expect(() => validateL2RpcUrl('not-a-url-secret')).toThrow(/^Invalid L2 RPC URL$/);
+      expect(() => validateL2RpcUrl('ws://127.0.0.1:8545')).toThrow(
+        /^Invalid L2 RPC URL protocol: must be http: or https:$/
+      );
+      expect(() => validateL2RpcUrl('secretcred:secretpass@rpc.example/v2/key')).toThrow(
+        /^Invalid L2 RPC URL protocol: must be http: or https:$/
+      );
+    });
   });
 
   describe('extractDepositFromForgeOutput', () => {
@@ -205,6 +259,91 @@ describe('L2GasEstimator', () => {
         expect(estimator.extractDepositFromForgeOutput(output)).not.toBeNull();
       }
     );
+
+    it('extracts Forge labeled addresses including labels containing parentheses', () => {
+      const opaqueData = buildOpaqueData({
+        value: BigInt(7),
+        gasLimit: BigInt(75_000),
+        data: '0xbeef',
+      });
+      const output = buildForgeTrace({
+        from: `L1CrossDomainMessenger (Proxy): [${FROM_ADDR}]`,
+        to: `L2CrossDomainMessenger: [${TO_ADDR}]`,
+        version: '0',
+        opaqueData,
+      });
+
+      expect(estimator.extractDepositFromForgeOutput(output)).toEqual({
+        from: FROM_ADDR,
+        to: TO_ADDR,
+        value: BigInt(7),
+        gasLimit: BigInt(75_000),
+        isCreation: false,
+        data: '0xbeef',
+      });
+    });
+
+    it('handles labels containing colons and commas without confusing from and to fields', () => {
+      const opaqueData = buildOpaqueData({
+        value: BigInt(9),
+        gasLimit: BigInt(80_000),
+        data: '0xcafe',
+      });
+      const output = buildForgeTrace({
+        from: `to: Sender, Proxy (v1): [${FROM_ADDR}]`,
+        to: `Target, L2: [${TO_ADDR}]`,
+        version: '0',
+        opaqueData,
+      });
+
+      expect(estimator.extractDepositFromForgeOutput(output)).toEqual({
+        from: FROM_ADDR,
+        to: TO_ADDR,
+        value: BigInt(9),
+        gasLimit: BigInt(80_000),
+        isCreation: false,
+        data: '0xcafe',
+      });
+    });
+
+    it('rejects trailing junk after version or opaqueData', () => {
+      const validOpaque = buildOpaqueData({ data: '0x1234' });
+      expect(
+        estimator.extractDepositFromForgeOutput(
+          buildForgeTrace({
+            from: FROM_ADDR,
+            to: TO_ADDR,
+            version: '0 junk',
+            opaqueData: validOpaque,
+          })
+        )
+      ).toBeNull();
+      expect(
+        estimator.extractDepositFromForgeOutput(
+          buildForgeTrace({
+            from: FROM_ADDR,
+            to: TO_ADDR,
+            version: '0',
+            opaqueData: `${validOpaque} junk`,
+          })
+        )
+      ).toBeNull();
+    });
+
+    it('warns when multiple TransactionDeposited events appear and extracts the first', () => {
+      const firstOpaque = buildOpaqueData({ value: BigInt(1), gasLimit: BigInt(21_000) });
+      const secondOpaque = buildOpaqueData({ value: BigInt(2), gasLimit: BigInt(42_000) });
+      const output = [
+        buildForgeTrace({ from: FROM_ADDR, to: TO_ADDR, version: '0', opaqueData: firstOpaque }),
+        buildForgeTrace({ from: TO_ADDR, to: FROM_ADDR, version: '0', opaqueData: secondOpaque }),
+      ].join('\n');
+
+      const result = estimator.extractDepositFromForgeOutput(output);
+      expect(result?.value).toBe(BigInt(1));
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining('Found 2 TransactionDeposited events')
+      );
+    });
 
     it('returns null for empty output or output without TransactionDeposited', () => {
       expect(estimator.extractDepositFromForgeOutput('')).toBeNull();
@@ -360,21 +499,22 @@ describe('L2GasEstimator', () => {
       await expect(
         estimator.estimateL2Gas('http://127.0.0.1:8545', sampleDeposit, { timeoutMs: -50 })
       ).rejects.toThrow(RangeError);
+      await expect(
+        estimator.estimateL2Gas('http://127.0.0.1:8545', sampleDeposit, {
+          timeoutMs: MAX_RPC_TIMEOUT_MS + 1,
+        })
+      ).rejects.toThrow(RangeError);
+      await expect(
+        estimator.estimateL2Gas('http://127.0.0.1:8545', sampleDeposit, { timeoutMs: 0.5 })
+      ).rejects.toThrow(RangeError);
     });
 
     it('sends eth_estimateGas with expected transaction params and logs only RPC origin', async () => {
       const receivedRequests: Array<{ method: string; params: unknown[] }> = [];
-      const server = await startTestServer((req, res) => {
-        let body = '';
-        req.on('data', chunk => {
-          body += chunk;
-        });
-        req.on('end', () => {
-          const parsed = JSON.parse(body) as { id: number; method: string; params: unknown[] };
-          receivedRequests.push({ method: parsed.method, params: parsed.params });
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ jsonrpc: '2.0', id: parsed.id, result: '0x5208' }));
-        });
+      const server = await startJsonRpcServer((parsed, res) => {
+        receivedRequests.push({ method: parsed.method, params: parsed.params });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: parsed.id, result: '0x5208' }));
       });
 
       try {
@@ -403,20 +543,10 @@ describe('L2GasEstimator', () => {
 
     it('omits "to" and logs contract creation when isCreation is true', async () => {
       let sentTx: Record<string, unknown> | undefined;
-      const server = await startTestServer((req, res) => {
-        let body = '';
-        req.on('data', chunk => {
-          body += chunk;
-        });
-        req.on('end', () => {
-          const parsed = JSON.parse(body) as {
-            id: number;
-            params: [Record<string, unknown>];
-          };
-          sentTx = parsed.params[0];
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ jsonrpc: '2.0', id: parsed.id, result: '0x186a0' }));
-        });
+      const server = await startJsonRpcServer((parsed, res) => {
+        sentTx = parsed.params[0] as Record<string, unknown>;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ jsonrpc: '2.0', id: parsed.id, result: '0x186a0' }));
       });
 
       try {
@@ -440,14 +570,40 @@ describe('L2GasEstimator', () => {
       }
     });
 
-    it('wraps JSON-RPC errors and redacts secret RPC paths from logs and error messages', async () => {
-      const server = await startTestServer((req, res) => {
-        let body = '';
-        req.on('data', chunk => {
-          body += chunk;
+    it.each([null, 'not-hex', '0x', '0x0', 12345])(
+      'rejects malformed or non-positive eth_estimateGas response (%p)',
+      async badResult => {
+        const server = await startJsonRpcServer((parsed, res) => {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ jsonrpc: '2.0', id: parsed.id, result: badResult }));
         });
-        req.on('end', () => {
-          const parsed = JSON.parse(body) as { id: number };
+
+        try {
+          const estimator = new L2GasEstimator();
+          await expect(estimator.estimateL2Gas(server.url, sampleDeposit)).rejects.toThrow(
+            /Invalid eth_estimateGas response/
+          );
+        } finally {
+          await server.close();
+        }
+      }
+    );
+
+    it.each([
+      {
+        label: 'path + token query',
+        buildUrl: (base: string) => `${base}/v2/secret-api-token?token=hidden-query-secret`,
+      },
+      {
+        label: 'basic auth + secret path',
+        buildUrl: (base: string) =>
+          base.replace('http://', 'http://rpcuser:secret-basic-pass@') +
+          '/v2/secret-api-token?token=hidden-query-secret',
+      },
+    ])(
+      'redacts RPC secrets from error messages and inspected errors on JSON-RPC errors ($label)',
+      async ({ buildUrl }) => {
+        const server = await startJsonRpcServer((parsed, res) => {
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(
             JSON.stringify({
@@ -457,20 +613,72 @@ describe('L2GasEstimator', () => {
             })
           );
         });
+
+        try {
+          const estimator = new L2GasEstimator();
+          const urlWithSecret = buildUrl(server.url);
+          const err = await estimator.estimateL2Gas(urlWithSecret, sampleDeposit).catch(e => e);
+
+          expect(err).toBeInstanceOf(Error);
+          expect((err as Error).message).toMatch(
+            /Failed to estimate L2 gas:[\s\S]*execution reverted/i
+          );
+          expect((err as Error).cause).toBeUndefined();
+          const inspected = util.inspect(err);
+          for (const leaked of ['secret-api-token', 'hidden-query-secret', 'secret-basic-pass']) {
+            expect((err as Error).message).not.toContain(leaked);
+            expect(inspected).not.toContain(leaked);
+          }
+          expect(errorSpy).not.toHaveBeenCalled();
+        } finally {
+          await server.close();
+        }
+      }
+    );
+
+    it('redacts RPC secrets from error messages and inspected errors on HTTP 500 errors', async () => {
+      const server = await startTestServer((_req, res) => {
+        res.writeHead(500, { 'Content-Type': 'text/plain' });
+        res.end('Internal Server Error');
       });
 
       try {
-        const estimator = new L2GasEstimator();
-        const urlWithSecret = `${server.url}/v2/secret-api-token`;
+        const estimator = new L2GasEstimator({ timeoutMs: 2_000 });
+        const urlWithSecret =
+          server.url.replace('http://', 'http://rpcuser:secret-basic-pass@') +
+          '/v2/secret-api-token?token=hidden-query-secret';
         const err = await estimator.estimateL2Gas(urlWithSecret, sampleDeposit).catch(e => e);
 
         expect(err).toBeInstanceOf(Error);
-        expect((err as Error).message).toMatch(
-          /Failed to estimate L2 gas:[\s\S]*execution reverted/i
-        );
-        expect((err as Error).message).not.toContain('secret-api-token');
-        const loggedError = errorSpy.mock.calls.flat().join('\n');
-        expect(loggedError).not.toContain('secret-api-token');
+        expect((err as Error).cause).toBeUndefined();
+        const inspected = util.inspect(err);
+        for (const leaked of ['secret-api-token', 'hidden-query-secret', 'secret-basic-pass']) {
+          expect((err as Error).message).not.toContain(leaked);
+          expect(inspected).not.toContain(leaked);
+        }
+      } finally {
+        await server.close();
+      }
+    });
+
+    it('redacts secret path and query fragments echoed verbatim by an upstream HTTP 403 body', async () => {
+      const server = await startTestServer((req, res) => {
+        res.writeHead(403, { 'Content-Type': 'text/plain' });
+        res.end(`Forbidden for path ${req.url}`);
+      });
+
+      try {
+        const estimator = new L2GasEstimator({ timeoutMs: 2_000 });
+        const urlWithSecret = `${server.url}/v2/secret-api-token?token=hidden-query-secret`;
+        const err = await estimator.estimateL2Gas(urlWithSecret, sampleDeposit).catch(e => e);
+
+        expect(err).toBeInstanceOf(Error);
+        expect((err as Error).cause).toBeUndefined();
+        const inspected = util.inspect(err);
+        for (const leaked of ['secret-api-token', 'hidden-query-secret']) {
+          expect((err as Error).message).not.toContain(leaked);
+          expect(inspected).not.toContain(leaked);
+        }
       } finally {
         await server.close();
       }
@@ -494,6 +702,7 @@ describe('L2GasEstimator', () => {
           .catch(e => e);
 
         expect(isAbortError(err)).toBe(true);
+        expect((err as Error).cause).toBeUndefined();
         expect(requestCount).toBe(0);
       } finally {
         await server.close();

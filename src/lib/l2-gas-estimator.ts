@@ -1,23 +1,18 @@
-import {
-  createPublicClient,
-  http,
-  Hex,
-  Address,
-  slice,
-  hexToBigInt,
-  hexToBool,
-  numberToHex,
-} from 'viem';
+import { createPublicClient, http, Hex, Address, slice, hexToBigInt, numberToHex } from 'viem';
 import { createAbortError } from './abort';
 
 export const DEFAULT_RPC_TIMEOUT_MS = 30_000;
+export const MAX_RPC_TIMEOUT_MS = 2_147_483_647;
 
 // opaqueData layout (TransactionDeposited v0):
 // abi.encodePacked(msg.value [32], _value [32], _gasLimit [8], _isCreation [1], _data [remaining])
 const MIN_OPAQUE_DATA_BYTES = 73;
-const ADDRESS_PATTERN = /^0x[0-9a-fA-F]{40}$/;
 const HEX_PATTERN = /^0x[0-9a-fA-F]+$/;
 const VERSION_ZERO_PATTERN = /^(?:0|0x0+)$/i;
+// Anchored full-body match for TransactionDeposited(from, to, version, opaqueData),
+// accepting either `0x<40 hex>` or Foundry labeled `<label>: [0x<40 hex>]` addresses.
+const DEPOSIT_EVENT_BODY_PATTERN =
+  /^\s*from:\s*(?:(?:[^[\]]*?):\s*\[(0x[0-9a-fA-F]{40})\]|(0x[0-9a-fA-F]{40}))\s*,\s*to:\s*(?:(?:[^[\]]*?):\s*\[(0x[0-9a-fA-F]{40})\]|(0x[0-9a-fA-F]{40}))\s*,\s*version:\s*([^\s,]+)\s*,\s*opaqueData:\s*(0x[0-9a-fA-F]+)\s*$/;
 
 export type DepositTransaction = {
   from: Address;
@@ -38,12 +33,14 @@ export type EstimateL2GasOptions = {
 };
 
 function assertValidTimeoutMs(timeoutMs: number): void {
-  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
-    throw new RangeError(`Invalid RPC timeoutMs: ${timeoutMs}. Must be a positive finite number.`);
+  if (!Number.isInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > MAX_RPC_TIMEOUT_MS) {
+    throw new RangeError(
+      `Invalid RPC timeoutMs: ${timeoutMs}. Must be a positive integer up to ${MAX_RPC_TIMEOUT_MS}.`
+    );
   }
 }
 
-function parseRpcUrl(rpcUrl: string): URL {
+export function validateL2RpcUrl(rpcUrl: string): URL {
   let parsed: URL;
   try {
     parsed = new URL(rpcUrl);
@@ -51,21 +48,100 @@ function parseRpcUrl(rpcUrl: string): URL {
     throw new Error('Invalid L2 RPC URL');
   }
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error(`Invalid L2 RPC URL protocol "${parsed.protocol}": must be http: or https:`);
+    throw new Error('Invalid L2 RPC URL protocol: must be http: or https:');
   }
   return parsed;
 }
 
-function sanitizeRpcErrorMessage(message: string, rpcUrl: string, origin: string): string {
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function safeDecodeUriComponent(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
+function sanitizeRpcErrorMessage(message: string, rpcUrl: string, parsedUrl: URL): string {
+  const origin = parsedUrl.origin;
   let sanitized = message;
   if (rpcUrl !== origin) {
     sanitized = sanitized.replaceAll(rpcUrl, origin);
   }
-  const normalizedHref = new URL(rpcUrl).href;
-  if (normalizedHref !== origin && normalizedHref !== rpcUrl) {
-    sanitized = sanitized.replaceAll(normalizedHref, origin);
+  if (parsedUrl.href !== origin && parsedUrl.href !== rpcUrl) {
+    sanitized = sanitized.replaceAll(parsedUrl.href, origin);
+  }
+  // Redact URL variants rewritten by viem/fetch (e.g. stripped basic-auth credentials,
+  // rewritten query parameters such as ?token=redacted, or explicit default ports).
+  const hostPattern = parsedUrl.port
+    ? escapeRegExp(parsedUrl.host)
+    : `${escapeRegExp(parsedUrl.hostname)}(?::${parsedUrl.protocol === 'https:' ? '443' : '80'})?`;
+  const hostUrlPattern = new RegExp(
+    `${escapeRegExp(parsedUrl.protocol)}//(?:[^\\s/@"'<>]+@)?${hostPattern}(?:[/?#][^\\s"'<>\`]*)?`,
+    'gi'
+  );
+  sanitized = sanitized.replace(hostUrlPattern, origin);
+
+  // Also redact secret URL components (path, query, credentials) if an upstream server echoes
+  // only a fragment such as "Cannot POST /v2/secret-key" without the full URL.
+  const secretFragments = new Set<string>();
+  const addFragment = (value: string) => {
+    if (value.length > 0) {
+      secretFragments.add(value);
+      const decoded = safeDecodeUriComponent(value);
+      if (decoded.length > 0) secretFragments.add(decoded);
+    }
+  };
+  if (parsedUrl.pathname.length > 1) {
+    addFragment(parsedUrl.pathname + parsedUrl.search);
+    addFragment(parsedUrl.pathname);
+    for (const segment of parsedUrl.pathname.split('/')) {
+      if (segment.length >= 6) addFragment(segment);
+    }
+  }
+  if (parsedUrl.search.length > 1) {
+    addFragment(parsedUrl.search);
+    for (const [key, value] of parsedUrl.searchParams) {
+      if (value.length > 0) {
+        addFragment(`${key}=${value}`);
+        if (value.length >= 6) addFragment(value);
+      }
+    }
+  }
+  addFragment(parsedUrl.password);
+  addFragment(parsedUrl.username);
+
+  for (const fragment of Array.from(secretFragments).sort((a, b) => b.length - a.length)) {
+    sanitized = sanitized.replaceAll(fragment, '<redacted>');
   }
   return sanitized;
+}
+
+function extractEventBodies(output: string, eventName: string): string[] {
+  const prefix = `emit ${eventName}(`;
+  const bodies: string[] = [];
+  let searchFrom = 0;
+
+  while (searchFrom < output.length) {
+    const start = output.indexOf(prefix, searchFrom);
+    if (start === -1) break;
+    const bodyStart = start + prefix.length;
+    let depth = 1;
+    let index = bodyStart;
+    while (index < output.length && depth > 0) {
+      if (output[index] === '(') depth += 1;
+      else if (output[index] === ')') depth -= 1;
+      index += 1;
+    }
+    if (depth !== 0) break;
+    bodies.push(output.slice(bodyStart, index - 1));
+    searchFrom = index;
+  }
+
+  return bodies;
 }
 
 export class L2GasEstimator {
@@ -91,51 +167,36 @@ export class L2GasEstimator {
 
       // Look for TransactionDeposited event in forge output with -vvvv verbosity
       // Format: emit TransactionDeposited(from: 0x..., to: 0x..., version: 0, opaqueData: 0x...)
-      const eventMatch = forgeOutput.match(/emit TransactionDeposited\(([^)]*)\)/);
-      if (!eventMatch) {
+      const eventBodies = extractEventBodies(forgeOutput, 'TransactionDeposited');
+      if (eventBodies.length === 0) {
         console.warn('Could not find TransactionDeposited event in forge output');
         console.warn('This may indicate the transaction does not emit TransactionDeposited');
         return null;
       }
+      if (eventBodies.length > 1) {
+        console.warn(
+          `Found ${eventBodies.length} TransactionDeposited events in forge output; estimating gas for the first event only`
+        );
+      }
 
-      const eventBody = eventMatch[1];
-
-      // Extract 'from' address (L2 sender, already aliased if needed)
-      const fromMatch = eventBody.match(/\bfrom:\s*(0x[^\s,)]+)/);
-      if (!fromMatch || !ADDRESS_PATTERN.test(fromMatch[1])) {
-        console.warn('Could not extract valid "from" address from TransactionDeposited event');
+      const eventMatch = eventBodies[0].match(DEPOSIT_EVENT_BODY_PATTERN);
+      if (!eventMatch) {
+        console.warn('Malformed TransactionDeposited event fields in forge output');
         return null;
       }
-      const from = fromMatch[1] as Address;
 
-      // Extract 'to' address (L2 target)
-      const toMatch = eventBody.match(/\bto:\s*(0x[^\s,)]+)/);
-      if (!toMatch || !ADDRESS_PATTERN.test(toMatch[1])) {
-        console.warn('Could not extract valid "to" address from TransactionDeposited event');
-        return null;
-      }
-      const to = toMatch[1] as Address;
+      const from = (eventMatch[1] ?? eventMatch[2]) as Address;
+      const to = (eventMatch[3] ?? eventMatch[4]) as Address;
+      const version = eventMatch[5];
+      const opaqueDataRaw = eventMatch[6];
 
       // Require supported TransactionDeposited version (v0)
-      const versionMatch = eventBody.match(/\bversion:\s*([^\s,)]+)/);
-      if (!versionMatch) {
-        console.warn('Could not extract "version" from TransactionDeposited event');
-        return null;
-      }
-      if (!VERSION_ZERO_PATTERN.test(versionMatch[1])) {
-        console.warn(`Unsupported TransactionDeposited version: ${versionMatch[1]}`);
+      if (!VERSION_ZERO_PATTERN.test(version)) {
+        console.warn(`Unsupported TransactionDeposited version: ${version}`);
         return null;
       }
 
-      // Extract opaqueData hex string
-      const opaqueDataMatch = eventBody.match(/\bopaqueData:\s*(0x[^\s,)]*)/);
-      if (!opaqueDataMatch) {
-        console.warn('Could not extract opaqueData from TransactionDeposited event');
-        return null;
-      }
-
-      const opaqueDataRaw = opaqueDataMatch[1];
-      if (!HEX_PATTERN.test(opaqueDataRaw) || (opaqueDataRaw.length - 2) % 2 !== 0) {
+      if ((opaqueDataRaw.length - 2) % 2 !== 0) {
         console.warn('Malformed opaqueData hex string in TransactionDeposited event');
         return null;
       }
@@ -170,7 +231,7 @@ export class L2GasEstimator {
         console.warn(`Invalid isCreation byte in opaqueData: ${isCreationHex}`);
         return null;
       }
-      const isCreation = hexToBool(isCreationHex as Hex);
+      const isCreation = isCreationHex === '0x01';
 
       // Extract _data (remaining bytes; handle exact 73-byte payload with empty calldata)
       const data: Hex = opaqueDataBytes > MIN_OPAQUE_DATA_BYTES ? slice(opaqueData, 73) : '0x';
@@ -197,13 +258,13 @@ export class L2GasEstimator {
     deposit: DepositTransaction,
     options: EstimateL2GasOptions = {}
   ): Promise<bigint> {
-    const parsedUrl = parseRpcUrl(l2RpcUrl);
+    const parsedUrl = validateL2RpcUrl(l2RpcUrl);
     const timeoutMs = options.timeoutMs ?? this.defaultTimeoutMs;
     assertValidTimeoutMs(timeoutMs);
     const { signal } = options;
 
     if (signal?.aborted) {
-      throw createAbortError('L2 gas estimation was aborted', { cause: signal.reason });
+      throw createAbortError('L2 gas estimation was aborted');
     }
 
     console.log('🔧 Estimating L2 gas with viem...');
@@ -240,9 +301,12 @@ export class L2GasEstimator {
         { signal: rpcSignal }
       )) as unknown;
       if (typeof gasHex !== 'string' || !HEX_PATTERN.test(gasHex)) {
-        throw new Error(`Invalid eth_estimateGas response: ${String(gasHex)}`);
+        throw new Error('Invalid eth_estimateGas response: expected positive hex quantity');
       }
       const gasEstimate = hexToBigInt(gasHex as Hex);
+      if (gasEstimate <= BigInt(0)) {
+        throw new Error('Invalid eth_estimateGas response: expected positive hex quantity');
+      }
 
       console.log('✅ L2 gas estimation completed');
       console.log(`   Estimated gas: ${gasEstimate}`);
@@ -250,15 +314,14 @@ export class L2GasEstimator {
       return gasEstimate;
     } catch (error) {
       if (signal?.aborted) {
-        throw createAbortError('L2 gas estimation was aborted', { cause: error });
+        throw createAbortError('L2 gas estimation was aborted');
       }
       if (rpcTimeoutSignal.aborted) {
-        throw new Error(`L2 gas estimation timed out after ${timeoutMs}ms`, { cause: error });
+        throw new Error(`L2 gas estimation timed out after ${timeoutMs}ms`);
       }
       const rawMessage = error instanceof Error ? error.message : String(error);
-      const message = sanitizeRpcErrorMessage(rawMessage, l2RpcUrl, parsedUrl.origin);
-      console.error('❌ L2 gas estimation failed:', message);
-      throw new Error(`Failed to estimate L2 gas: ${message}`, { cause: error });
+      const message = sanitizeRpcErrorMessage(rawMessage, l2RpcUrl, parsedUrl);
+      throw new Error(`Failed to estimate L2 gas: ${message}`);
     }
   }
 }

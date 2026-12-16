@@ -7,7 +7,7 @@ import {
 } from '@/lib/forge-command';
 import { findContractDeploymentsRootFrom } from '@/lib/task-catalog';
 import { runWithShutdownSignals } from '@/lib/shutdown-signals';
-import { L2GasEstimator } from '@/lib/l2-gas-estimator';
+import { L2GasEstimator, validateL2RpcUrl } from '@/lib/l2-gas-estimator';
 import { writeFileSync, mkdirSync } from 'fs';
 import path from 'path';
 import { parseArgs } from 'node:util';
@@ -95,10 +95,31 @@ async function main() {
     return;
   }
 
-  if (estimateL2Gas && !l2RpcUrl) {
-    console.error('--l2-rpc-url is required when using --estimate-l2-gas');
-    process.exitCode = 1;
-    return;
+  let l2GasBuffer = 20;
+  if (estimateL2Gas) {
+    if (!l2RpcUrl) {
+      console.error('--l2-rpc-url is required when using --estimate-l2-gas');
+      process.exitCode = 1;
+      return;
+    }
+    try {
+      validateL2RpcUrl(l2RpcUrl);
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error));
+      process.exitCode = 1;
+      return;
+    }
+    l2GasBuffer =
+      l2GasBufferFlag === undefined
+        ? 20
+        : /^\d+$/.test(l2GasBufferFlag)
+          ? Number.parseInt(l2GasBufferFlag, 10)
+          : Number.NaN;
+    if (!Number.isInteger(l2GasBuffer) || l2GasBuffer < 0 || l2GasBuffer > 100) {
+      console.error('--l2-gas-buffer must be an integer between 0 and 100');
+      process.exitCode = 1;
+      return;
+    }
   }
 
   const workdir = path.resolve(process.cwd(), workdirFlag);
@@ -140,14 +161,6 @@ async function main() {
   let resultWithL2Gas = result;
   if (estimateL2Gas && l2RpcUrl) {
     console.log('\n📊 L2 Gas Estimation enabled');
-
-    const l2GasBuffer = l2GasBufferFlag ? Number.parseInt(l2GasBufferFlag, 10) : 20;
-
-    if (!Number.isInteger(l2GasBuffer) || l2GasBuffer < 0 || l2GasBuffer > 100) {
-      console.error('--l2-gas-buffer must be an integer between 0 and 100');
-      process.exitCode = 1;
-      return;
-    }
 
     try {
       const estimator = new L2GasEstimator();
@@ -197,7 +210,10 @@ async function main() {
         };
       }
     } catch (error) {
-      console.error('❌ L2 gas estimation failed:', error);
+      console.error(
+        '❌ L2 gas estimation failed:',
+        error instanceof Error ? error.message : String(error)
+      );
       console.log('⚠️  Continuing without L2 gas estimation');
     }
   }
