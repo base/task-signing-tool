@@ -925,27 +925,38 @@ describe('StateDiffClient.simulate locking, containment, and cleanup', () => {
         },
       ]
     );
+    const stateDiffPayload = JSON.stringify({
+      targetSafe: '0x0000000000000000000000000000000000000001',
+      dataToSign: `0x1901${'a'.repeat(64)}${'b'.repeat(64)}`,
+      stateDiff: emptyArray,
+      preimages: emptyArray,
+      overrides: emptyOverrides,
+    });
     const spy = spyRunCommand(client).mockImplementation(async () => {
-      await fs.writeFile(
-        stateDiffFile,
-        JSON.stringify({
-          targetSafe: '0x0000000000000000000000000000000000000001',
-          dataToSign: `0x1901${'a'.repeat(64)}${'b'.repeat(64)}`,
-          stateDiff: emptyArray,
-          preimages: emptyArray,
-          overrides: emptyOverrides,
-        })
-      );
+      await fs.writeFile(stateDiffFile, stateDiffPayload);
       return mockResult({ code: 0 });
     });
 
     try {
-      const { result } = await client.simulate(
+      const { result, forgeOutputTruncated } = await client.simulate(
         rpcUrl,
         ['NOTE=hello world', 'forge', 'script', 'Test', '--sig', 'run(uint256, address)'],
         evmDir
       );
       expect(result.cmd).toBe("NOTE='hello world' forge script Test --sig 'run(uint256, address)'");
+      expect(forgeOutputTruncated).toBe(false);
+
+      const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        spy.mockImplementationOnce(async () => {
+          await fs.writeFile(stateDiffFile, stateDiffPayload);
+          return mockResult({ code: 0, stdoutTruncated: true });
+        });
+        const truncatedSim = await client.simulate(rpcUrl, ['forge', 'script', 'Test'], evmDir);
+        expect(truncatedSim.forgeOutputTruncated).toBe(true);
+      } finally {
+        warnSpy.mockRestore();
+      }
     } finally {
       spy.mockRestore();
       server.closeAllConnections();

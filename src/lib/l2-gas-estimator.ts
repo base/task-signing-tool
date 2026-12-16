@@ -33,6 +33,10 @@ export type EstimateL2GasOptions = {
   signal?: AbortSignal;
 };
 
+export type ExtractDepositOptions = {
+  truncated?: boolean;
+};
+
 function extractEventBodies(output: string, eventName: string): string[] | null {
   const prefix = `emit ${eventName}(`;
   const bodies: string[] = [];
@@ -111,7 +115,16 @@ export class L2GasEstimator {
    * The -vvvv flag is automatically added by genValidationFile when --estimate-l2-gas is enabled.
    * Format: emit TransactionDeposited(from: 0x..., to: 0x..., version: 0, opaqueData: 0x...)
    */
-  extractDepositFromForgeOutput(forgeOutput: string): DepositTransaction | null {
+  extractDepositFromForgeOutput(
+    forgeOutput: string,
+    options: ExtractDepositOptions = {}
+  ): DepositTransaction | null {
+    if (options.truncated) {
+      console.warn(
+        'Forge output was truncated; refusing to extract TransactionDeposited event from partial output'
+      );
+      return null;
+    }
     if (typeof forgeOutput !== 'string' || forgeOutput.length === 0) {
       console.warn('Could not find TransactionDeposited event in forge output');
       return null;

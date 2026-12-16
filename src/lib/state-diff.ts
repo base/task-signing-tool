@@ -152,6 +152,7 @@ export class StateDiffClient {
   ): Promise<{
     result: TaskConfig;
     forgeOutput: string;
+    forgeOutputTruncated: boolean;
     safeTxTypedData?: SafeTxTypedData;
   }> {
     validateHttpRpcUrl(rpcUrl, 'RPC URL');
@@ -243,6 +244,7 @@ export class StateDiffClient {
       const simResult = {
         result,
         forgeOutput: stdout,
+        forgeOutputTruncated: stdoutTruncated,
         safeTxTypedData: parsed.safeTx
           ? buildSafeTxTypedData({
               encodedSafeTx: parsed.safeTx,

@@ -171,6 +171,18 @@ describe('L2GasEstimator', () => {
       );
     });
 
+    it('returns null and warns when forge output was truncated even if a valid event appears in the tail', () => {
+      const output = buildForgeTrace({
+        from: FROM_ADDR,
+        to: TO_ADDR,
+        version: '0',
+        opaqueData: buildOpaqueData({ value: BigInt(1) }),
+      });
+
+      expect(estimator.extractDepositFromForgeOutput(output, { truncated: true })).toBeNull();
+      expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('Forge output was truncated'));
+    });
+
     it.each([
       ['empty output', ''],
       ['no event', 'No events emitted'],

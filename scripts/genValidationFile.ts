@@ -163,7 +163,7 @@ async function main() {
     process.exitCode = sim.exitCode;
     return;
   }
-  const { result, forgeOutput } = sim.value;
+  const { result, forgeOutput, forgeOutputTruncated } = sim.value;
 
   // Optionally estimate L2 gas for deposit transactions
   let resultWithL2Gas = result;
@@ -174,16 +174,14 @@ async function main() {
       const estimator = new L2GasEstimator();
 
       // Extract deposit transaction from TransactionDeposited event in forge output
-      const deposit = estimator.extractDepositFromForgeOutput(forgeOutput);
+      const deposit = estimator.extractDepositFromForgeOutput(forgeOutput, {
+        truncated: forgeOutputTruncated,
+      });
 
       if (!deposit) {
         console.error('❌ Could not extract TransactionDeposited event from forge output');
         console.log('⚠️  Continuing without L2 gas estimation');
       } else {
-        console.log(`   L2 Target: ${deposit.isCreation ? '<contract creation>' : deposit.to}`);
-        console.log(`   L2 Value: ${deposit.value}`);
-        console.log(`   L2 Data length: ${deposit.data.length} chars`);
-
         // Estimate L2 gas using viem under shutdown signal handling
         const gasEstimation = await runWithShutdownSignals(signal =>
           estimator.estimateL2Gas(l2RpcUrl, deposit, { signal })

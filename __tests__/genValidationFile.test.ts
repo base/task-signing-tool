@@ -67,6 +67,7 @@ async function writeStubOttrEnv(tmpRoot: string): Promise<void> {
   const certPem = new X509Certificate(new Uint8Array(Buffer.from(rawBytes, 'base64'))).toString();
   const ottrDir = path.join(tmpRoot, '.ottr');
   await fs.mkdir(ottrDir, { recursive: true });
+  await fs.mkdir(path.join(tmpRoot, 'bin'), { recursive: true });
   await fs.writeFile(path.join(ottrDir, 'device-certificate.pem'), certPem);
   await fs.writeFile(path.join(tmpRoot, 'bin', 'ottr-cli'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
 }
@@ -374,43 +375,41 @@ describe('genValidationFile L2 gas estimation CLI', () => {
     };
 
     try {
-      const badL1 = await runCli(['--rpc-url', 'not-a-url-secret']);
+      const [badL1, badL2, badBuffer, badLedger, unsafeLedger] = await Promise.all([
+        runCli(['--rpc-url', 'not-a-url-secret']),
+        runCli([
+          '--rpc-url',
+          'http://127.0.0.1:8545',
+          '--estimate-l2-gas',
+          '--l2-rpc-url',
+          'ws://127.0.0.1:8545',
+        ]),
+        runCli([
+          '--rpc-url',
+          'http://127.0.0.1:8545',
+          '--estimate-l2-gas',
+          '--l2-rpc-url',
+          'http://127.0.0.1:8545',
+          '--l2-gas-buffer',
+          '20abc',
+        ]),
+        runCli(['--rpc-url', 'http://127.0.0.1:8545', '--ledger-id', '0abc']),
+        runCli(['--rpc-url', 'http://127.0.0.1:8545', '--ledger-id', '99999999999999999999']),
+      ]);
+
       expect(badL1.exit.code).toBe(1);
       expect(badL1.stderr).toContain('Invalid RPC URL');
       expect(badL1.stderr).not.toContain('secret');
 
-      const badL2 = await runCli([
-        '--rpc-url',
-        'http://127.0.0.1:8545',
-        '--estimate-l2-gas',
-        '--l2-rpc-url',
-        'ws://127.0.0.1:8545',
-      ]);
       expect(badL2.exit.code).toBe(1);
       expect(badL2.stderr).toContain('Invalid L2 RPC URL protocol');
 
-      const badBuffer = await runCli([
-        '--rpc-url',
-        'http://127.0.0.1:8545',
-        '--estimate-l2-gas',
-        '--l2-rpc-url',
-        'http://127.0.0.1:8545',
-        '--l2-gas-buffer',
-        '20abc',
-      ]);
       expect(badBuffer.exit.code).toBe(1);
       expect(badBuffer.stderr).toContain('--l2-gas-buffer must be an integer between 0 and 100');
 
-      const badLedger = await runCli(['--rpc-url', 'http://127.0.0.1:8545', '--ledger-id', '0abc']);
       expect(badLedger.exit.code).toBe(1);
       expect(badLedger.stderr).toContain('--ledger-id must be a non-negative integer');
 
-      const unsafeLedger = await runCli([
-        '--rpc-url',
-        'http://127.0.0.1:8545',
-        '--ledger-id',
-        '99999999999999999999',
-      ]);
       expect(unsafeLedger.exit.code).toBe(1);
       expect(unsafeLedger.stderr).toContain('--ledger-id must be a non-negative integer');
 
@@ -616,6 +615,94 @@ describe('genValidationFile L2 gas estimation CLI', () => {
       ]) {
         expect(combined).not.toContain(secret);
       }
+    } finally {
+      cli.kill('SIGKILL');
+      await l1Rpc.close();
+      await l2Rpc.close();
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('skips L2 gas estimation when forge stdout is head-truncated even if a valid event remains in the tail', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'gen-val-l2-truncated-'));
+    const outFile = path.join(tmpRoot, 'out.json');
+    const workdir = path.join(tmpRoot, 'evm');
+    await fs.mkdir(workdir, { recursive: true });
+    await writeStubOttrEnv(tmpRoot);
+
+    const opaqueData = encodePacked(
+      ['uint256', 'uint256', 'uint64', 'bool', 'bytes'],
+      [BigInt(0), BigInt(0), BigInt(100_000), false, '0x1234']
+    );
+    const traceLine = `    ├─ emit TransactionDeposited(from: 0x1111111111111111111111111111111111111111, to: 0x2222222222222222222222222222222222222222, version: 0, opaqueData: ${opaqueData})`;
+    const stateDiffFixturePath = path.join(tmpRoot, 'fixture-stateDiff.json');
+    await fs.writeFile(stateDiffFixturePath, buildMinimalStateDiffJson());
+    const emitTruncatedScript = path.join(tmpRoot, 'emit-truncated.cjs');
+    await fs.writeFile(
+      emitTruncatedScript,
+      [
+        "const fs = require('fs');",
+        `fs.copyFileSync(${JSON.stringify(stateDiffFixturePath)}, 'stateDiff.json');`,
+        // Exceed DEFAULT_MAX_STDOUT_CHARS (16 MiB) before emitting a valid deposit event so
+        // BoundedBuffer drops the head while keeping the tail event intact.
+        "const chunk = 'x'.repeat(1024 * 1024);",
+        'for (let i = 0; i < 17; i += 1) process.stdout.write(chunk);',
+        `process.stdout.write(${JSON.stringify(`\n${traceLine}\n`)});`,
+      ].join('\n')
+    );
+    const shimPath = await writeFakeForgeShim(
+      tmpRoot,
+      `#!/bin/sh\nexec "${process.execPath}" "${emitTruncatedScript}"\n`
+    );
+
+    const l1Rpc = await startJsonRpcServer((parsed, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: parsed.id, result: '0x1' }));
+    });
+    let l2Requests = 0;
+    const l2Rpc = await startJsonRpcServer((parsed, res) => {
+      l2Requests += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: parsed.id, result: '0x186a0' }));
+    });
+
+    const cli = spawn(
+      'node',
+      [
+        '--import',
+        'tsx',
+        GEN_VALIDATION_SCRIPT,
+        '--rpc-url',
+        l1Rpc.url,
+        '--workdir',
+        workdir,
+        '--forge-cmd',
+        'forge script Test',
+        '--estimate-l2-gas',
+        '--l2-rpc-url',
+        l2Rpc.url,
+        '--out',
+        outFile,
+      ],
+      { stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env, PATH: shimPath, HOME: tmpRoot } }
+    );
+    let stderr = '';
+    cli.stderr.setEncoding('utf8');
+    cli.stderr.on('data', (chunk: string) => {
+      stderr += chunk;
+    });
+
+    try {
+      const exit = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+        resolve => cli.once('close', (code, signal) => resolve({ code, signal }))
+      );
+
+      expect(exit).toEqual({ code: 0, signal: null });
+      expect(l2Requests).toBe(0);
+      expect(stderr).toContain('Forge output was truncated');
+      const written = JSON.parse(await fs.readFile(outFile, 'utf8'));
+      expect(written.l2GasEstimation).toBeUndefined();
+      expect(written.cmd).not.toContain('L2_GAS_LIMIT=');
     } finally {
       cli.kill('SIGKILL');
       await l1Rpc.close();
