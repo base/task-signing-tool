@@ -3,7 +3,7 @@ import { homedir } from 'os';
 import { delimiter, join } from 'path';
 import { getAddress, keccak256, recoverAddress, type Hex } from 'viem';
 import { isAbortError } from './abort';
-import { CommandTimeoutError, runCommand, tailOutput } from './subprocess';
+import { buildSubprocessEnv, CommandTimeoutError, runCommand, tailOutput } from './subprocess';
 import { EIP712SIGN_NOT_FOUND_ERROR, type SigningResult } from './types/signing';
 
 // Generous: the signer reviews hashes or SafeTx fields on the device before confirming.
@@ -92,6 +92,7 @@ export async function runEip712sign(
       args,
       cwd: process.cwd(),
       timeoutMs: options?.timeoutMs ?? SIGN_TIMEOUT_MS,
+      env: buildSubprocessEnv(),
       signal: options?.signal,
     });
     if (result.code === 0) {

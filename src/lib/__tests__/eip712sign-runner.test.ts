@@ -4,6 +4,7 @@ import { getAddress, keccak256, serializeSignature, type Hex } from 'viem';
 import { privateKeyToAccount, sign } from 'viem/accounts';
 import { createAbortError } from '../abort';
 import {
+  buildSubprocessEnv,
   CommandTimeoutError,
   tailOutput,
   type RunCommandOptions,
@@ -16,6 +17,7 @@ const mockExistsSync = jest.fn<(path: string) => boolean>();
 const mockHomedir = jest.fn<() => string>();
 
 jest.unstable_mockModule('../subprocess', () => ({
+  buildSubprocessEnv,
   CommandTimeoutError,
   runCommand: mockRunCommand,
   tailOutput,
@@ -182,20 +184,37 @@ describe('runEip712sign', () => {
     mockHomedir.mockReturnValue('/home/tester');
   });
 
-  it('invokes runCommand with default timeout and forwards signal', async () => {
-    const controller = new AbortController();
-    mockRunCommand.mockResolvedValue(okResult('ok'));
+  it('invokes runCommand with default timeout, sanitized env, and forwarded signal', async () => {
+    const prevAws = process.env.AWS_SECRET_ACCESS_KEY;
+    const prevGh = process.env.GITHUB_TOKEN;
+    process.env.AWS_SECRET_ACCESS_KEY = 'secret-aws-key';
+    process.env.GITHUB_TOKEN = 'ghp_secret';
+    try {
+      const controller = new AbortController();
+      mockRunCommand.mockResolvedValue(okResult('ok'));
 
-    const res = await runEip712sign(['--ledger'], { signal: controller.signal });
+      const res = await runEip712sign(['--ledger'], { signal: controller.signal });
 
-    expect(res).toEqual({ success: true, stdout: 'ok' });
-    expect(mockRunCommand).toHaveBeenCalledWith({
-      command: 'eip712sign',
-      args: ['--ledger'],
-      cwd: process.cwd(),
-      timeoutMs: SIGN_TIMEOUT_MS,
-      signal: controller.signal,
-    });
+      expect(res).toEqual({ success: true, stdout: 'ok' });
+      expect(mockRunCommand).toHaveBeenCalledWith({
+        command: 'eip712sign',
+        args: ['--ledger'],
+        cwd: process.cwd(),
+        timeoutMs: SIGN_TIMEOUT_MS,
+        env: expect.not.objectContaining({
+          AWS_SECRET_ACCESS_KEY: expect.anything(),
+          GITHUB_TOKEN: expect.anything(),
+        }),
+        signal: controller.signal,
+      });
+      const passedEnv = mockRunCommand.mock.calls[0]?.[0]?.env;
+      expect(passedEnv?.PATH).toBe(process.env.PATH);
+    } finally {
+      if (prevAws === undefined) delete process.env.AWS_SECRET_ACCESS_KEY;
+      else process.env.AWS_SECRET_ACCESS_KEY = prevAws;
+      if (prevGh === undefined) delete process.env.GITHUB_TOKEN;
+      else process.env.GITHUB_TOKEN = prevGh;
+    }
   });
 
   it('maps non-zero exit codes and signal terminations without treating them as timeouts', async () => {

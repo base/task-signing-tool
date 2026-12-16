@@ -6,12 +6,75 @@ const OUTPUT_TAIL_CHARS = 2000;
 const DEFAULT_MAX_STDOUT_CHARS = 16 * 1024 * 1024;
 const DEFAULT_MAX_STDERR_CHARS = 1 * 1024 * 1024;
 
+const ALLOWED_SUBPROCESS_ENV_KEYS = new Set([
+  'PATH',
+  'HOME',
+  'USER',
+  'LOGNAME',
+  'TMPDIR',
+  'TMP',
+  'TEMP',
+  'TERM',
+  'COLORTERM',
+  'NO_COLOR',
+  'LANG',
+  'LANGUAGE',
+  'TZ',
+  'NODE_EXTRA_CA_CERTS',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'ALL_PROXY',
+  'NO_PROXY',
+  'http_proxy',
+  'https_proxy',
+  'all_proxy',
+  'no_proxy',
+]);
+
+const ALLOWED_SUBPROCESS_ENV_PREFIXES = ['LC_', 'XDG_', 'SSL_', 'MISE_', 'FOUNDRY_'] as const;
+
+function isAllowedSubprocessEnvKey(key: string): boolean {
+  return (
+    ALLOWED_SUBPROCESS_ENV_KEYS.has(key) ||
+    ALLOWED_SUBPROCESS_ENV_PREFIXES.some(prefix => key.startsWith(prefix))
+  );
+}
+
+/**
+ * Builds a sanitized subprocess environment from an explicit toolchain allowlist
+ * (stripping ambient secrets such as cloud credentials and API tokens) and merges
+ * explicit caller overrides on top.
+ */
+export type SubprocessEnv = Record<string, string | undefined>;
+
+export function buildSubprocessEnv(
+  overrides?: SubprocessEnv,
+  sourceEnv: SubprocessEnv = process.env
+): SubprocessEnv {
+  const sanitized: SubprocessEnv = {};
+  for (const [key, value] of Object.entries(sourceEnv)) {
+    if (value !== undefined && isAllowedSubprocessEnvKey(key)) {
+      sanitized[key] = value;
+    }
+  }
+  if (overrides) {
+    for (const [key, value] of Object.entries(overrides)) {
+      if (value === undefined) {
+        delete sanitized[key];
+      } else {
+        sanitized[key] = value;
+      }
+    }
+  }
+  return sanitized;
+}
+
 export type RunCommandOptions = {
   command: string;
   args: string[];
   cwd: string;
   timeoutMs: number;
-  env?: NodeJS.ProcessEnv;
+  env?: SubprocessEnv;
   killGraceMs?: number;
   signal?: AbortSignal;
   maxStdoutChars?: number;
@@ -148,6 +211,7 @@ function formatTerminationError(
 
 /**
  * Spawns a command in its own process group (on POSIX) with bounded in-memory output,
+ * a sanitized toolchain environment by default (`buildSubprocessEnv()`),
  * AbortSignal cancellation, timeout escalation (SIGTERM -> SIGKILL + pipe destruction),
  * and best-effort process-group cleanup on process exit.
  *
@@ -162,7 +226,7 @@ export function runCommand({
   args,
   cwd,
   timeoutMs,
-  env = process.env,
+  env = buildSubprocessEnv(),
   killGraceMs = DEFAULT_KILL_GRACE_MS,
   signal,
   maxStdoutChars = DEFAULT_MAX_STDOUT_CHARS,
@@ -176,7 +240,7 @@ export function runCommand({
 
     const child = spawn(command, args, {
       cwd,
-      env,
+      env: env as NodeJS.ProcessEnv,
       stdio: ['ignore', 'pipe', 'pipe'],
       detached: process.platform !== 'win32',
       shell: false,
