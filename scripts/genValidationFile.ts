@@ -159,12 +159,20 @@ async function main() {
         console.error('❌ Could not extract TransactionDeposited event from forge output');
         console.log('⚠️  Continuing without L2 gas estimation');
       } else {
-        console.log(`   L2 Target: ${deposit.to}`);
+        console.log(`   L2 Target: ${deposit.isCreation ? '<contract creation>' : deposit.to}`);
         console.log(`   L2 Value: ${deposit.value}`);
         console.log(`   L2 Data length: ${deposit.data.length} chars`);
 
-        // Estimate L2 gas using viem
-        const gasUsed = await estimator.estimateL2Gas(l2RpcUrl, deposit);
+        // Estimate L2 gas using viem under shutdown signal handling
+        const gasEstimation = await runWithShutdownSignals(signal =>
+          estimator.estimateL2Gas(l2RpcUrl, deposit, { signal })
+        );
+        if (gasEstimation.aborted) {
+          console.error(`Aborted by ${gasEstimation.signal}`);
+          process.exitCode = gasEstimation.exitCode;
+          return;
+        }
+        const gasUsed = gasEstimation.value;
 
         const recommendedGasLimit = (gasUsed * BigInt(100 + l2GasBuffer)) / BigInt(100);
 
