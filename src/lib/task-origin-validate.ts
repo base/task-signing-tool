@@ -186,9 +186,15 @@ async function packValidatedTaskFolder(
     },
     sortedFiles
   );
-  for await (const chunk of stream) {
-    const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
-    chunks.push(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
+  const reader = stream.getReader();
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
   }
   return Buffer.concat(chunks);
 }
