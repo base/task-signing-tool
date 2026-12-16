@@ -134,7 +134,7 @@ async function main() {
 
   const ledgerId = ledgerIdFlag === undefined ? 0 : parseStrictInt(ledgerIdFlag);
 
-  if (!Number.isInteger(ledgerId) || ledgerId < 0) {
+  if (!Number.isSafeInteger(ledgerId) || ledgerId < 0) {
     console.error('--ledger-id must be a non-negative integer');
     process.exitCode = 1;
     return;

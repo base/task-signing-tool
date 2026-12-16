@@ -11,7 +11,7 @@ import {
 import { BalanceChange, StateChange, StateOverride, TaskConfig } from './types/index';
 import contractsCfg from './config/contracts.json';
 import { createAbortError } from './abort';
-import { rpcRequest } from './rpc';
+import { parsePositiveHexQuantity, rpcRequest, validateHttpRpcUrl } from './rpc';
 import { assertRealPathWithinDir, assertWithinDir } from './path-validation';
 import {
   extractScriptFilePath,
@@ -154,6 +154,7 @@ export class StateDiffClient {
     forgeOutput: string;
     safeTxTypedData?: SafeTxTypedData;
   }> {
+    validateHttpRpcUrl(rpcUrl, 'RPC URL');
     const realAllowedDir = await fs.realpath(this.allowedDir);
     // Validate workdir (including resolved symlinks) to prevent path traversal attacks
     const realWorkdir = await assertRealPathWithinDir(workdir, realAllowedDir);
@@ -281,7 +282,7 @@ export class StateDiffClient {
   }
 
   private async fetchChainId(rpcUrl: string, signal?: AbortSignal): Promise<string> {
-    const chainIdHex = await rpcRequest<string>({
+    const chainIdHex = await rpcRequest({
       rpcUrl,
       method: 'eth_chainId',
       timeoutMs: RPC_TIMEOUT_MS,
@@ -290,7 +291,7 @@ export class StateDiffClient {
       timeoutMessage: `StateDiffClient::simulate: eth_chainId RPC timed out after ${RPC_TIMEOUT_MS}ms.`,
       errorPrefix: 'StateDiffClient::simulate: eth_chainId RPC failed',
     });
-    return BigInt(chainIdHex).toString();
+    return parsePositiveHexQuantity(chainIdHex, 'eth_chainId').toString();
   }
 
   private async assertScriptTargetWithinAllowedDir(

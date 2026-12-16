@@ -1,13 +1,17 @@
 import { Address, Hex, hexToBigInt, numberToHex, slice } from 'viem';
 import { createAbortError } from './abort';
-import { assertValidTimeoutMs, rpcRequest, validateHttpRpcUrl } from './rpc';
+import {
+  assertValidTimeoutMs,
+  parsePositiveHexQuantity,
+  rpcRequest,
+  validateHttpRpcUrl,
+} from './rpc';
 
 export const DEFAULT_RPC_TIMEOUT_MS = 30_000;
 
 // opaqueData layout (TransactionDeposited v0):
 // abi.encodePacked(msg.value [32], _value [32], _gasLimit [8], _isCreation [1], _data [remaining])
 const MIN_OPAQUE_DATA_BYTES = 73;
-const HEX_PATTERN = /^0x[0-9a-fA-F]+$/;
 const VERSION_ZERO_PATTERN = /^(?:0|0x0+)$/i;
 const ANSI_ESCAPE_PATTERN = new RegExp(`${String.fromCharCode(0x1b)}\\[[0-9;]*[A-Za-z]`, 'g');
 
@@ -29,7 +33,7 @@ export type EstimateL2GasOptions = {
   signal?: AbortSignal;
 };
 
-function extractEventBodies(output: string, eventName: string): string[] {
+function extractEventBodies(output: string, eventName: string): string[] | null {
   const prefix = `emit ${eventName}(`;
   const bodies: string[] = [];
   let searchFrom = 0;
@@ -45,7 +49,7 @@ function extractEventBodies(output: string, eventName: string): string[] {
       else if (output[index] === ')') depth -= 1;
       index += 1;
     }
-    if (depth !== 0) break;
+    if (depth !== 0) return null;
     bodies.push(output.slice(bodyStart, index - 1));
     searchFrom = index;
   }
@@ -115,6 +119,10 @@ export class L2GasEstimator {
 
     const cleanOutput = forgeOutput.replace(ANSI_ESCAPE_PATTERN, '');
     const eventBodies = extractEventBodies(cleanOutput, 'TransactionDeposited');
+    if (eventBodies === null) {
+      console.warn('Malformed or truncated TransactionDeposited event in forge output');
+      return null;
+    }
     if (eventBodies.length === 0) {
       console.warn('Could not find TransactionDeposited event in forge output');
       console.warn('This may indicate the transaction does not emit TransactionDeposited');
@@ -205,7 +213,7 @@ export class L2GasEstimator {
       data: deposit.data,
     };
 
-    const gasHex = await rpcRequest<unknown>({
+    const gasHex = await rpcRequest({
       rpcUrl: l2RpcUrl,
       method: 'eth_estimateGas',
       params: [txRequest],
@@ -217,13 +225,7 @@ export class L2GasEstimator {
       errorPrefix: 'Failed to estimate L2 gas',
     });
 
-    if (typeof gasHex !== 'string' || !HEX_PATTERN.test(gasHex)) {
-      throw new Error('Invalid eth_estimateGas response: expected positive hex quantity');
-    }
-    const gasEstimate = hexToBigInt(gasHex as Hex);
-    if (gasEstimate <= BigInt(0)) {
-      throw new Error('Invalid eth_estimateGas response: expected positive hex quantity');
-    }
+    const gasEstimate = parsePositiveHexQuantity(gasHex, 'eth_estimateGas');
 
     console.log('✅ L2 gas estimation completed');
     console.log(`   Estimated gas: ${gasEstimate}`);

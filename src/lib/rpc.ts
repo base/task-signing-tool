@@ -1,7 +1,16 @@
-import { BaseError, createPublicClient, http, HttpRequestError, RpcRequestError } from 'viem';
+import {
+  BaseError,
+  createPublicClient,
+  Hex,
+  hexToBigInt,
+  http,
+  HttpRequestError,
+  RpcRequestError,
+} from 'viem';
 import { createAbortError } from './abort';
 
 const MAX_TIMER_MS = 2_147_483_647;
+const HEX_QUANTITY_PATTERN = /^0x[0-9a-fA-F]+$/;
 
 export type RpcRequestOptions = {
   rpcUrl: string;
@@ -36,6 +45,17 @@ export function assertValidTimeoutMs(timeoutMs: number): void {
   }
 }
 
+export function parsePositiveHexQuantity(value: unknown, method: string): bigint {
+  if (typeof value !== 'string' || !HEX_QUANTITY_PATTERN.test(value)) {
+    throw new Error(`Invalid ${method} response: expected positive hex quantity`);
+  }
+  const parsed = hexToBigInt(value as Hex);
+  if (parsed <= BigInt(0)) {
+    throw new Error(`Invalid ${method} response: expected positive hex quantity`);
+  }
+  return parsed;
+}
+
 function findInCauseChain<T>(error: unknown, match: (value: unknown) => value is T): T | undefined {
   const seen = new Set<unknown>();
   let current: unknown = error;
@@ -68,7 +88,7 @@ function extractSystemErrorCode(error: unknown): string | undefined {
  * Formats an RPC error from structured viem fields and the sanitized origin only,
  * avoiding raw URLs, HTTP response bodies, credentials, and request-body calldata dumps.
  */
-export function formatRpcError(error: unknown, origin: string): string {
+function formatRpcError(error: unknown, origin: string): string {
   const rpcError = findInCauseChain(
     error,
     (e): e is RpcRequestError => e instanceof RpcRequestError
@@ -102,7 +122,7 @@ export function formatRpcError(error: unknown, origin: string): string {
   return String(error);
 }
 
-export async function rpcRequest<T>(options: RpcRequestOptions): Promise<T> {
+export async function rpcRequest(options: RpcRequestOptions): Promise<unknown> {
   const {
     rpcUrl,
     method,
@@ -129,9 +149,9 @@ export async function rpcRequest<T>(options: RpcRequestOptions): Promise<T> {
 
   try {
     const request = params !== undefined ? { method, params } : { method };
-    return (await client.request(request as Parameters<typeof client.request>[0], {
+    return await client.request(request as Parameters<typeof client.request>[0], {
       signal: rpcSignal,
-    })) as T;
+    });
   } catch (error) {
     if (signal?.aborted) {
       throw createAbortError(abortMessage);

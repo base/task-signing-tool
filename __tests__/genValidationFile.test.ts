@@ -405,6 +405,15 @@ describe('genValidationFile L2 gas estimation CLI', () => {
       expect(badLedger.exit.code).toBe(1);
       expect(badLedger.stderr).toContain('--ledger-id must be a non-negative integer');
 
+      const unsafeLedger = await runCli([
+        '--rpc-url',
+        'http://127.0.0.1:8545',
+        '--ledger-id',
+        '99999999999999999999',
+      ]);
+      expect(unsafeLedger.exit.code).toBe(1);
+      expect(unsafeLedger.stderr).toContain('--ledger-id must be a non-negative integer');
+
       await expect(fs.access(forgeRanFile)).rejects.toThrow();
     } finally {
       await fs.rm(tmpRoot, { recursive: true, force: true });

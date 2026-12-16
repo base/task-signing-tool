@@ -158,6 +158,19 @@ describe('L2GasEstimator', () => {
       );
     });
 
+    it('returns null and warns when a second TransactionDeposited event is truncated', () => {
+      const first = buildOpaqueData({ value: BigInt(1) });
+      const output = [
+        buildForgeTrace({ from: FROM_ADDR, to: TO_ADDR, version: '0', opaqueData: first }),
+        `    ├─ emit TransactionDeposited(from: ${TO_ADDR}, to: ${FROM_ADDR}`,
+      ].join('\n');
+
+      expect(estimator.extractDepositFromForgeOutput(output)).toBeNull();
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining('Malformed or truncated TransactionDeposited event')
+      );
+    });
+
     it.each([
       ['empty output', ''],
       ['no event', 'No events emitted'],

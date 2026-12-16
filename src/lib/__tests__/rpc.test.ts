@@ -1,7 +1,12 @@
 import { describe, expect, it } from '@jest/globals';
 import util from 'node:util';
 import { isAbortError } from '../abort';
-import { assertValidTimeoutMs, rpcRequest, validateHttpRpcUrl } from '../rpc';
+import {
+  assertValidTimeoutMs,
+  parsePositiveHexQuantity,
+  rpcRequest,
+  validateHttpRpcUrl,
+} from '../rpc';
 import { startJsonRpcServer, startTestServer } from './http-helpers';
 
 describe('rpc helpers', () => {
@@ -34,6 +39,22 @@ describe('rpc helpers', () => {
       'rejects invalid timeoutMs (%s)',
       timeoutMs => {
         expect(() => assertValidTimeoutMs(timeoutMs)).toThrow(RangeError);
+      }
+    );
+  });
+
+  describe('parsePositiveHexQuantity', () => {
+    it('parses positive hex quantities', () => {
+      expect(parsePositiveHexQuantity('0x1', 'eth_chainId')).toBe(BigInt(1));
+      expect(parsePositiveHexQuantity('0x5208', 'eth_estimateGas')).toBe(BigInt(21_000));
+    });
+
+    it.each([null, undefined, '', '0x', '0x0', '0x00', '10', 'not-hex', 123])(
+      'rejects malformed or non-positive value (%p)',
+      badValue => {
+        expect(() => parsePositiveHexQuantity(badValue, 'eth_chainId')).toThrow(
+          /^Invalid eth_chainId response: expected positive hex quantity$/
+        );
       }
     );
   });
