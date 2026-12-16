@@ -7,11 +7,16 @@ import {
 } from '@/lib/forge-command';
 import { findContractDeploymentsRootFrom } from '@/lib/task-catalog';
 import { runWithShutdownSignals } from '@/lib/shutdown-signals';
-import { L2GasEstimator, validateL2RpcUrl } from '@/lib/l2-gas-estimator';
+import { L2GasEstimator } from '@/lib/l2-gas-estimator';
+import { validateHttpRpcUrl } from '@/lib/rpc';
 import { writeFileSync, mkdirSync } from 'fs';
 import path from 'path';
 import { parseArgs } from 'node:util';
 import { generateDeviceCertificate } from './genTaskOriginSig';
+
+function parseStrictInt(value: string): number {
+  return /^\d+$/.test(value) ? Number.parseInt(value, 10) : Number.NaN;
+}
 
 function printUsage(): void {
   const msg = `
@@ -95,6 +100,14 @@ async function main() {
     return;
   }
 
+  try {
+    validateHttpRpcUrl(rpcUrl, 'RPC URL');
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+    return;
+  }
+
   let l2GasBuffer = 20;
   if (estimateL2Gas) {
     if (!l2RpcUrl) {
@@ -103,18 +116,13 @@ async function main() {
       return;
     }
     try {
-      validateL2RpcUrl(l2RpcUrl);
+      validateHttpRpcUrl(l2RpcUrl, 'L2 RPC URL');
     } catch (error) {
       console.error(error instanceof Error ? error.message : String(error));
       process.exitCode = 1;
       return;
     }
-    l2GasBuffer =
-      l2GasBufferFlag === undefined
-        ? 20
-        : /^\d+$/.test(l2GasBufferFlag)
-          ? Number.parseInt(l2GasBufferFlag, 10)
-          : Number.NaN;
+    l2GasBuffer = l2GasBufferFlag === undefined ? 20 : parseStrictInt(l2GasBufferFlag);
     if (!Number.isInteger(l2GasBuffer) || l2GasBuffer < 0 || l2GasBuffer > 100) {
       console.error('--l2-gas-buffer must be an integer between 0 and 100');
       process.exitCode = 1;
@@ -124,7 +132,7 @@ async function main() {
 
   const workdir = path.resolve(process.cwd(), workdirFlag);
 
-  const ledgerId = ledgerIdFlag ? Number.parseInt(ledgerIdFlag, 10) : 0;
+  const ledgerId = ledgerIdFlag === undefined ? 0 : parseStrictInt(ledgerIdFlag);
 
   if (!Number.isInteger(ledgerId) || ledgerId < 0) {
     console.error('--ledger-id must be a non-negative integer');

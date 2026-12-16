@@ -1,8 +1,6 @@
 import { promises as fs } from 'fs';
 import path from 'path';
 import {
-  createPublicClient,
-  http,
   decodeAbiParameters,
   encodeAbiParameters,
   keccak256,
@@ -13,6 +11,7 @@ import {
 import { BalanceChange, StateChange, StateOverride, TaskConfig } from './types/index';
 import contractsCfg from './config/contracts.json';
 import { createAbortError } from './abort';
+import { rpcRequest } from './rpc';
 import { assertRealPathWithinDir, assertWithinDir } from './path-validation';
 import {
   extractScriptFilePath,
@@ -282,29 +281,16 @@ export class StateDiffClient {
   }
 
   private async fetchChainId(rpcUrl: string, signal?: AbortSignal): Promise<string> {
-    // Disable viem's internal timer and drive timeout + caller cancellation through one signal
-    // because viem's HTTP transport replaces its internal timeout signal when a caller signal is
-    // provided.
-    const rpcTimeoutSignal = AbortSignal.timeout(RPC_TIMEOUT_MS);
-    const rpcSignal = signal ? AbortSignal.any([signal, rpcTimeoutSignal]) : rpcTimeoutSignal;
-    const client = createPublicClient({ transport: http(rpcUrl, { timeout: 0 }) });
-    try {
-      const chainIdHex = (await client.request(
-        { method: 'eth_chainId' },
-        { signal: rpcSignal }
-      )) as string;
-      return BigInt(chainIdHex).toString();
-    } catch (err) {
-      if (signal?.aborted) {
-        throw createAbortError('StateDiffClient::simulate: simulation was aborted.');
-      }
-      if (rpcTimeoutSignal.aborted) {
-        throw new Error(
-          `StateDiffClient::simulate: eth_chainId RPC timed out after ${RPC_TIMEOUT_MS}ms.`
-        );
-      }
-      throw err;
-    }
+    const chainIdHex = await rpcRequest<string>({
+      rpcUrl,
+      method: 'eth_chainId',
+      timeoutMs: RPC_TIMEOUT_MS,
+      signal,
+      abortMessage: 'StateDiffClient::simulate: simulation was aborted.',
+      timeoutMessage: `StateDiffClient::simulate: eth_chainId RPC timed out after ${RPC_TIMEOUT_MS}ms.`,
+      errorPrefix: 'StateDiffClient::simulate: eth_chainId RPC failed',
+    });
+    return BigInt(chainIdHex).toString();
   }
 
   private async assertScriptTargetWithinAllowedDir(
