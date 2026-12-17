@@ -20,5 +20,17 @@ export default {
   roots: ['<rootDir>'],
   modulePaths: ['<rootDir>'],
   moduleDirectories: ['node_modules', '<rootDir>'],
-  collectCoverageFrom: ['utils/**/*.{ts,js}', '!utils/**/*.d.ts', '!utils/examples/**'],
+  // Scope coverage to in-process Node-tested source and scripts.
+  // Excludes React/DOM client paths (testEnvironment: 'node') and top-level
+  // CLI entrypoints exercised via subprocesses or thin wrappers.
+  collectCoverageFrom: [
+    'src/**/*.ts',
+    'scripts/**/*.ts',
+    '!src/components/**',
+    '!src/hooks/**',
+    '!scripts/check-overrides.ts',
+    '!scripts/genValidationFile.ts',
+    '!**/*.d.ts',
+    '!**/__tests__/**',
+  ],
 };
