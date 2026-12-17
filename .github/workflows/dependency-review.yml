@@ -28,3 +28,4 @@ jobs:
           fail-on-severity: high
           fail-on-scopes: runtime, development, unknown
           show-patched-versions: true
+          show-openssf-scorecard: false
