@@ -159,7 +159,6 @@ export const ValidationResults: React.FC<ValidationResultsProps> = ({
     error,
     result: validationResult,
     isLoading,
-    isInstallingDeps,
     runValidation,
   } = useValidationRunner({
     network,
@@ -192,12 +191,10 @@ export const ValidationResults: React.FC<ValidationResultsProps> = ({
   const stepInfo = getStepInfo(currentEntry, stepCounts);
 
   if (isLoading) {
-    const loadingTitle = isInstallingDeps ? 'Installing Dependencies' : 'Running Validation';
-
     return (
       <div className="flex flex-col items-center justify-center py-24 text-center">
         <div className="mb-6 h-16 w-16 animate-spin rounded-full border-4 border-[var(--cds-border)] border-t-[var(--cds-primary)]" />
-        <h3 className="text-xl font-semibold text-[var(--cds-text-primary)]">{loadingTitle}</h3>
+        <h3 className="text-xl font-semibold text-[var(--cds-text-primary)]">Running Validation</h3>
         <p className="mt-2 text-[var(--cds-text-secondary)]">This may take a few moments.</p>
       </div>
     );

@@ -1,4 +1,4 @@
-import { validateUpgrade } from '@/lib/validation-service';
+import { validateUpgrade, ValidationInProgressError } from '@/lib/validation-service';
 import { TaskCatalogError, TASK_CATALOG_ERROR_STATUS } from '@/lib/task-catalog';
 import { SimulationInProgressError } from '@/lib/state-diff';
 import { isAbortError } from '@/lib/abort';
@@ -55,7 +55,7 @@ export async function POST(req: NextRequest) {
       console.info('Validation aborted by client');
       return NextResponse.json({ error: 'Request aborted' }, { status: 499 });
     }
-    if (error instanceof SimulationInProgressError) {
+    if (error instanceof SimulationInProgressError || error instanceof ValidationInProgressError) {
       return NextResponse.json({ error: error.message }, { status: 409 });
     }
     console.error('Validation failed:', error);

@@ -3,7 +3,6 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { NextRequest } from 'next/server';
-import { POST as installDeps } from '@/app/api/install-deps/route';
 import { GET as getUpgradeConfig } from '@/app/api/upgrade-config/route';
 import { GET as getUpgrades } from '@/app/api/upgrades/route';
 import { resetContractDeploymentsRootCacheForTests } from '@/lib/task-catalog';
@@ -43,10 +42,11 @@ describe('standby EVM task integration', () => {
       'base-signer.json': makeProfile(
         `forge script --rpc-url http://127.0.0.1:1 ${STANDBY_SCRIPT_REL}:DelayUpgradeActivation --sig sign(address[]) []`
       ),
-    }
+    },
+    network: NetworkType = NetworkType.Mainnet
   ) {
     const taskDir = path.join(root, lifecycle, 'evm', 'tasks', id);
-    const configDir = path.join(taskDir, 'config', 'mainnet');
+    const configDir = path.join(taskDir, 'config', network);
     fs.mkdirSync(configDir, { recursive: true });
     fs.writeFileSync(path.join(configDir, 'README.md'), `# ${id}\n\nStatus: READY TO SIGN\n`);
     const validationsDir = path.join(configDir, 'validations');
@@ -126,7 +126,8 @@ describe('standby EVM task integration', () => {
   });
 
   it('validates standby forge script targets relative to active/evm and spawns with RECORD_STATE_DIFF=true', async () => {
-    const taskDir = createInvocation('standby', STANDBY_ID);
+    const taskDir = createInvocation('standby', STANDBY_ID, undefined, NetworkType.Sepolia);
+    fs.writeFileSync(path.join(taskDir, 'Makefile'), 'deps:\n\t@true\n');
     const scriptDir = path.join(taskDir, 'script');
     fs.mkdirSync(scriptDir, { recursive: true });
     fs.writeFileSync(path.join(scriptDir, 'DelayUpgradeActivation.s.sol'), '// stub\n');
@@ -134,7 +135,7 @@ describe('standby EVM task integration', () => {
     await expect(
       validateUpgrade({
         upgradeId: STANDBY_ID,
-        network: NetworkType.Mainnet,
+        network: NetworkType.Sepolia,
         taskConfigFileName: 'base-signer',
       })
     ).rejects.toThrow('forge command failed with exit code 73');
@@ -147,11 +148,58 @@ describe('standby EVM task integration', () => {
   });
 
   it('rejects a standby profile whose forge script target escapes the repository root', async () => {
-    createInvocation('standby', STANDBY_ID, {
-      'base-signer.json': makeProfile(
-        'forge script --rpc-url http://127.0.0.1:1 ../../../outside/Evil.s.sol:Evil'
-      ),
-    });
+    const taskDir = createInvocation(
+      'standby',
+      STANDBY_ID,
+      {
+        'base-signer.json': makeProfile(
+          'forge script --rpc-url http://127.0.0.1:1 ../../../outside/Evil.s.sol:Evil'
+        ),
+      },
+      NetworkType.Sepolia
+    );
+    fs.writeFileSync(path.join(taskDir, 'Makefile'), 'deps:\n\t@true\n');
+
+    await expect(
+      validateUpgrade({
+        upgradeId: STANDBY_ID,
+        network: NetworkType.Sepolia,
+        taskConfigFileName: 'base-signer',
+      })
+    ).rejects.toThrow(/Path traversal detected/);
+    expect(fs.existsSync(path.join(root, 'active', 'evm', 'from-forge-stub'))).toBe(false);
+  });
+
+  it('runs make TASK_NETWORK=<network> deps inside validateUpgrade and populates active/evm/lib before simulation', async () => {
+    const taskDir = createInvocation('standby', STANDBY_ID, undefined, NetworkType.Sepolia);
+    const scriptDir = path.join(taskDir, 'script');
+    fs.mkdirSync(scriptDir, { recursive: true });
+    fs.writeFileSync(path.join(scriptDir, 'DelayUpgradeActivation.s.sol'), '// stub\n');
+    fs.writeFileSync(
+      path.join(taskDir, 'Makefile'),
+      'deps:\n\t@test "$(TASK_NETWORK)" = sepolia\n\t@mkdir -p ../../../../active/evm/lib\n\t@printf ready > config/sepolia/deps-result\n'
+    );
+
+    await expect(
+      validateUpgrade({
+        upgradeId: STANDBY_ID,
+        network: NetworkType.Sepolia,
+        taskConfigFileName: 'base-signer',
+      })
+    ).rejects.toThrow('forge command failed with exit code 73');
+
+    expect(fs.existsSync(path.join(root, 'active', 'evm', 'lib'))).toBe(true);
+    expect(fs.readFileSync(path.join(taskDir, 'config', 'sepolia', 'deps-result'), 'utf8')).toBe(
+      'ready'
+    );
+  });
+
+  it('rejects mainnet standby tasks with skipTaskOriginValidation before running make deps or forge', async () => {
+    const taskDir = createInvocation('standby', STANDBY_ID, undefined, NetworkType.Mainnet);
+    fs.writeFileSync(
+      path.join(taskDir, 'Makefile'),
+      'deps:\n\t@printf ran > config/mainnet/deps-result\n'
+    );
 
     await expect(
       validateUpgrade({
@@ -159,30 +207,9 @@ describe('standby EVM task integration', () => {
         network: NetworkType.Mainnet,
         taskConfigFileName: 'base-signer',
       })
-    ).rejects.toThrow(/Path traversal detected/);
+    ).rejects.toThrow(/skipTaskOriginValidation is not allowed on mainnet/i);
+
+    expect(fs.existsSync(path.join(taskDir, 'config', 'mainnet', 'deps-result'))).toBe(false);
     expect(fs.existsSync(path.join(root, 'active', 'evm', 'from-forge-stub'))).toBe(false);
-  });
-
-  it('runs make TASK_NETWORK=<network> deps in the standby task directory and populates active/evm/lib', async () => {
-    const taskDir = createInvocation('standby', STANDBY_ID);
-    fs.writeFileSync(
-      path.join(taskDir, 'Makefile'),
-      'deps:\n\t@test "$(TASK_NETWORK)" = mainnet\n\t@mkdir -p ../../../../active/evm/lib\n\t@printf ready > config/mainnet/deps-result\n'
-    );
-
-    const response = await installDeps(
-      new NextRequest('http://localhost/api/install-deps', {
-        method: 'POST',
-        body: JSON.stringify({ network: 'mainnet', upgradeId: STANDBY_ID }),
-        headers: { 'Content-Type': 'application/json' },
-      })
-    );
-
-    expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ success: true });
-    expect(fs.existsSync(path.join(root, 'active', 'evm', 'lib'))).toBe(true);
-    expect(fs.readFileSync(path.join(taskDir, 'config', 'mainnet', 'deps-result'), 'utf8')).toBe(
-      'ready'
-    );
   });
 });

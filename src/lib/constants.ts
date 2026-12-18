@@ -3,7 +3,6 @@ import { NetworkType, TaskOriginRole } from './types';
 export const availableNetworks: NetworkType[] = [
   NetworkType.Mainnet,
   NetworkType.Sepolia,
-  NetworkType.SepoliaAlpha,
   NetworkType.Zeronet,
 ];
 

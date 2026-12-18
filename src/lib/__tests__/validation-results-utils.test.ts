@@ -377,7 +377,6 @@ describe('task origin evaluation', () => {
       ...validation({}, {}),
       taskOriginValidation: {
         enabled: false,
-        hidden: false,
         results: [{ role: 'taskCreator', success: false }],
       },
     });

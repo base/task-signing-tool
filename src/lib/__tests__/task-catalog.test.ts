@@ -79,6 +79,10 @@ describe('loadProfile', () => {
     const call = () => createTaskCatalog(tempDir).loadProfile(ACTIVE_TASK_ID, 'mainnet', 'missing');
     expect(call).toThrow(TaskCatalogError);
     expect(call).toThrow(expect.objectContaining({ kind: 'not-found' }));
+    expect(call).toThrow(
+      `Validation profile not found: active/evm/tasks/${ACTIVE_TASK_ID}/config/mainnet/validations/missing.json`
+    );
+    expect(call).not.toThrow(tempDir);
   });
 
   it('rethrows non-ENOENT profile read errors without wrapping them in TaskCatalogError', async () => {
@@ -204,6 +208,10 @@ describe('loadProfile', () => {
     const call = () => createTaskCatalog(tempDir).loadProfile(ACTIVE_TASK_ID, 'mainnet', 'signer');
     expect(call).toThrow(TaskCatalogError);
     expect(call).toThrow(expect.objectContaining({ kind: 'invalid-profile' }));
+    expect(call).toThrow(
+      `Validation profile is not a regular file: active/evm/tasks/${ACTIVE_TASK_ID}/config/mainnet/validations/signer.json`
+    );
+    expect(call).not.toThrow(tempDir);
   });
 
   it('rejects a FIFO named as a Validation profile without blocking', () => {
@@ -466,6 +474,10 @@ describe('listProfiles', () => {
       const call = () => createTaskCatalog(tempDir).listProfiles(ACTIVE_TASK_ID, 'mainnet');
       expect(call).toThrow(TaskCatalogError);
       expect(call).toThrow(expect.objectContaining({ kind: 'not-found' }));
+      expect(call).toThrow(
+        `Validations directory does not exist: active/evm/tasks/${ACTIVE_TASK_ID}/config/mainnet/validations`
+      );
+      expect(call).not.toThrow(tempDir);
     }
   );
 
@@ -535,6 +547,23 @@ describe('listProfiles', () => {
     expect(createTaskCatalog(tempDir).listProfiles('update-verifier-hashes', 'mainnet')).toEqual([
       { name: 'base-signer', displayName: 'Base Signer' },
       { name: 'security-council-signer', displayName: 'Security Council Signer' },
+    ]);
+  });
+
+  it('filters out JSON files whose profile id does not match ^[a-zA-Z0-9_-]+$', async () => {
+    const validations = path.join(
+      tempDir,
+      `active/evm/tasks/${ACTIVE_TASK_ID}/config/mainnet/validations`
+    );
+    await fs.mkdir(validations, { recursive: true });
+    await fs.writeFile(path.join(validations, 'valid_signer-1.json'), '{}');
+    await fs.writeFile(path.join(validations, '.json'), '{}');
+    await fs.writeFile(path.join(validations, 'foo.bar.json'), '{}');
+    await fs.writeFile(path.join(validations, 'has space.json'), '{}');
+    await fs.writeFile(path.join(validations, 'bad+id.json'), '{}');
+
+    expect(createTaskCatalog(tempDir).listProfiles(ACTIVE_TASK_ID, 'mainnet')).toEqual([
+      { name: 'valid_signer-1', displayName: 'Valid_signer 1' },
     ]);
   });
 });
