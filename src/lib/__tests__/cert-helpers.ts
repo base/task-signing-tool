@@ -1,4 +1,4 @@
-import { writeFileSync } from 'fs';
+import { promises as fs, writeFileSync } from 'fs';
 import path from 'path';
 import forge from 'node-forge';
 
@@ -58,4 +58,41 @@ export function writeSelfSignedCertificate(
   writeFileSync(keyPath, keyPem);
   writeFileSync(certPath, certPem);
   return { keyPath, certPath };
+}
+
+export async function writeOttrMintStub(
+  tmpRoot: string,
+  options: {
+    certPem: string;
+    keyPem: string;
+    argsFile?: string;
+  }
+): Promise<void> {
+  const binDir = path.join(tmpRoot, 'bin');
+  await fs.mkdir(binDir, { recursive: true });
+  const certFixture = path.join(tmpRoot, 'minted-cert.pem');
+  const keyFixture = path.join(tmpRoot, 'minted-key.pem');
+  await fs.writeFile(certFixture, options.certPem);
+  await fs.writeFile(keyFixture, options.keyPem);
+  const stubScript = path.join(tmpRoot, 'ottr-stub.cjs');
+  await fs.writeFile(
+    stubScript,
+    [
+      "const fs = require('fs');",
+      ...(options.argsFile
+        ? [
+            `fs.writeFileSync(${JSON.stringify(options.argsFile)}, JSON.stringify(process.argv.slice(2)));`,
+          ]
+        : []),
+      "const certIdx = process.argv.indexOf('--certificate-path');",
+      "const keyIdx = process.argv.indexOf('--private-key-path');",
+      `fs.copyFileSync(${JSON.stringify(certFixture)}, process.argv[certIdx + 1]);`,
+      `fs.copyFileSync(${JSON.stringify(keyFixture)}, process.argv[keyIdx + 1]);`,
+    ].join('\n')
+  );
+  await fs.writeFile(
+    path.join(binDir, 'ottr-cli'),
+    `#!/bin/sh\nexec "${process.execPath}" "${stubScript}" "$@"\n`,
+    { mode: 0o755 }
+  );
 }

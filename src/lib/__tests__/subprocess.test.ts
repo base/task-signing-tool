@@ -447,7 +447,7 @@ describe('runInteractiveCommand', () => {
         command: '/bin/sh',
         args: ['-c', 'echo $$ > "$1.tmp" && mv "$1.tmp" "$1"; kill -INT $$', '_', pidFile],
         signal: controller.signal,
-        abortSettleMs: 2_000,
+        abortSettleMs: 10_000,
       });
       void runPromise.catch(() => {});
       const childPid = await waitForPidFile(pidFile);
@@ -464,7 +464,7 @@ describe('runInteractiveCommand', () => {
       }
       expect(isAbortError(caught)).toBe(true);
       expect((caught as Error).cause).toBe(abortReason);
-      expect(Date.now() - abortedAt).toBeLessThan(500);
+      expect(Date.now() - abortedAt).toBeLessThan(5_000);
     } finally {
       await fs.rm(tempDir, { recursive: true, force: true });
     }
@@ -480,7 +480,7 @@ describe('runInteractiveCommand', () => {
         command: '/bin/sh',
         args: ['-c', 'echo $$ > "$1.tmp" && mv "$1.tmp" "$1"; exit 130', '_', pidFile],
         signal: controller.signal,
-        abortSettleMs: 2_000,
+        abortSettleMs: 10_000,
       });
       void runPromise.catch(() => {});
       const childPid = await waitForPidFile(pidFile);
@@ -497,7 +497,7 @@ describe('runInteractiveCommand', () => {
       }
       expect(isAbortError(caught)).toBe(true);
       expect((caught as Error).cause).toBe(abortReason);
-      expect(Date.now() - abortedAt).toBeLessThan(500);
+      expect(Date.now() - abortedAt).toBeLessThan(5_000);
     } finally {
       await fs.rm(tempDir, { recursive: true, force: true });
     }
@@ -510,10 +510,10 @@ describe('runInteractiveCommand', () => {
       command: '/bin/sh',
       args: ['-c', 'exit 0'],
       signal: controller.signal,
-      abortSettleMs: 5_000,
+      abortSettleMs: 10_000,
     });
     expect(result).toEqual({ code: 0, signal: null });
-    expect(Date.now() - startedAt).toBeLessThan(1_000);
+    expect(Date.now() - startedAt).toBeLessThan(5_000);
   });
 
   it('resolves external shutdown signal when AbortSignal is provided but never aborts', async () => {

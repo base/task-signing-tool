@@ -5,7 +5,7 @@ import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { encodeAbiParameters, encodePacked } from 'viem';
-import { createSelfSignedCertificate } from '@/lib/__tests__/cert-helpers';
+import { createSelfSignedCertificate, writeOttrMintStub } from '@/lib/__tests__/cert-helpers';
 import { startJsonRpcServer, startTestServer } from '@/lib/__tests__/http-helpers';
 import { waitForFile, waitForPidFile, waitForProcessExit } from '@/lib/__tests__/process-helpers';
 
@@ -62,44 +62,12 @@ function buildMinimalStateDiffJson(): string {
 
 async function writeStubOttrEnv(
   tmpRoot: string,
-  options: {
-    sanUri?: string;
-    notBefore?: Date;
-    notAfter?: Date;
-    argsCaptureFile?: string;
-  } = {}
+  options: { sanUri?: string; argsCaptureFile?: string } = {}
 ): Promise<void> {
   const { certPem, keyPem } = createSelfSignedCertificate({
     sanUri: options.sanUri ?? 'user:///test.creator@coinbase.com',
-    notBefore: options.notBefore,
-    notAfter: options.notAfter,
   });
-  await fs.mkdir(path.join(tmpRoot, 'bin'), { recursive: true });
-  const certFixture = path.join(tmpRoot, 'minted-cert.pem');
-  const keyFixture = path.join(tmpRoot, 'minted-key.pem');
-  await fs.writeFile(certFixture, certPem);
-  await fs.writeFile(keyFixture, keyPem);
-  const ottrStubScript = path.join(tmpRoot, 'ottr-stub.cjs');
-  await fs.writeFile(
-    ottrStubScript,
-    [
-      "const fs = require('fs');",
-      ...(options.argsCaptureFile
-        ? [
-            `fs.writeFileSync(${JSON.stringify(options.argsCaptureFile)}, JSON.stringify(process.argv.slice(2)));`,
-          ]
-        : []),
-      `const certIdx = process.argv.indexOf('--certificate-path');`,
-      `const keyIdx = process.argv.indexOf('--private-key-path');`,
-      `fs.copyFileSync(${JSON.stringify(certFixture)}, process.argv[certIdx + 1]);`,
-      `fs.copyFileSync(${JSON.stringify(keyFixture)}, process.argv[keyIdx + 1]);`,
-    ].join('\n')
-  );
-  await fs.writeFile(
-    path.join(tmpRoot, 'bin', 'ottr-cli'),
-    `#!/bin/sh\nexec "${process.execPath}" "${ottrStubScript}" "$@"\n`,
-    { mode: 0o755 }
-  );
+  await writeOttrMintStub(tmpRoot, { certPem, keyPem, argsFile: options.argsCaptureFile });
 }
 
 async function setupDepositFixture(
@@ -856,34 +824,6 @@ describe('genValidationFile ottr-cli invocation', () => {
       ]);
       const written = JSON.parse(await fs.readFile(outFile, 'utf8'));
       expect(written.taskOriginConfig.taskCreator.commonName).toBe('fresh.creator@coinbase.com');
-    });
-  });
-
-  it('fails when ottr-cli mints an ldap:/// facilitator cert instead of a user:/// cert', async () => {
-    await withOttrFixture('gen-val-wrong-scheme-', async ({ tmpRoot, outFile, spawnCli }) => {
-      await writeStubOttrEnv(tmpRoot, { sanUri: 'ldap:///base-facilitators' });
-
-      const { exit, stderr } = await spawnCli().done;
-
-      expect(exit).toEqual({ code: 1, signal: null });
-      expect(stderr).toContain('does not use the expected "user:///" scheme');
-      await expect(fs.access(outFile)).rejects.toThrow();
-    });
-  });
-
-  it('fails when ottr-cli mints an expired certificate', async () => {
-    await withOttrFixture('gen-val-expired-cert-', async ({ tmpRoot, outFile, spawnCli }) => {
-      await writeStubOttrEnv(tmpRoot, {
-        sanUri: 'user:///stale.creator@coinbase.com',
-        notBefore: new Date(Date.now() - 120_000),
-        notAfter: new Date(Date.now() - 60_000),
-      });
-
-      const { exit, stderr } = await spawnCli().done;
-
-      expect(exit).toEqual({ code: 1, signal: null });
-      expect(stderr).toMatch(/expired at/i);
-      await expect(fs.access(outFile)).rejects.toThrow();
     });
   });
 

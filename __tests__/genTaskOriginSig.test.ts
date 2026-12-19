@@ -24,6 +24,7 @@ import { isAbortError } from '@/lib/abort';
 import {
   createSelfSignedCertificate,
   writeSelfSignedCertificate,
+  writeOttrMintStub,
 } from '@/lib/__tests__/cert-helpers';
 import { waitForPidFile, waitForProcessExit } from '@/lib/__tests__/process-helpers';
 import type { TaskOriginRole } from '@/lib/types';
@@ -454,7 +455,43 @@ describe('signTaskWithCert', () => {
 
     await expect(
       signTaskWithCert(taskFolder, signatureDir, certPath, mismatchedKeyPath, 'taskCreator')
-    ).rejects.toThrow(/Private key does not match the leaf certificate/i);
+    ).rejects.toThrow(/Private key does not match the device certificate/i);
+    expect(TSAWitness.prototype.testify).not.toHaveBeenCalled();
+    expect(await fsp.readdir(signatureDir)).toEqual([]);
+  });
+
+  it('rejects an expired leaf certificate before calling TSA or writing a signature', async () => {
+    const { keyPath, certPath } = writeSelfSignedCertificate(directory, {
+      sanUri: 'user:///test@example.com',
+      notBefore: new Date(Date.now() - 120_000),
+      notAfter: new Date(Date.now() - 60_000),
+    });
+    const taskFolder = path.join(directory, 'task');
+    await fsp.mkdir(path.join(taskFolder, 'lib'), { recursive: true });
+    await fsp.writeFile(path.join(taskFolder, 'task.json'), '{}');
+    const signatureDir = path.join(directory, 'signatures');
+    await fsp.mkdir(signatureDir);
+
+    await expect(
+      signTaskWithCert(taskFolder, signatureDir, certPath, keyPath, 'taskCreator')
+    ).rejects.toThrow(/expired at/i);
+    expect(TSAWitness.prototype.testify).not.toHaveBeenCalled();
+    expect(await fsp.readdir(signatureDir)).toEqual([]);
+  });
+
+  it('rejects a leaf certificate whose SAN URI does not match the role', async () => {
+    const { keyPath, certPath } = writeSelfSignedCertificate(directory, {
+      sanUri: 'ldap:///base-facilitators',
+    });
+    const taskFolder = path.join(directory, 'task');
+    await fsp.mkdir(path.join(taskFolder, 'lib'), { recursive: true });
+    await fsp.writeFile(path.join(taskFolder, 'task.json'), '{}');
+    const signatureDir = path.join(directory, 'signatures');
+    await fsp.mkdir(signatureDir);
+
+    await expect(
+      signTaskWithCert(taskFolder, signatureDir, certPath, keyPath, 'taskCreator')
+    ).rejects.toThrow(/does not use the expected "user:\/\/\/" scheme/i);
     expect(TSAWitness.prototype.testify).not.toHaveBeenCalled();
     expect(await fsp.readdir(signatureDir)).toEqual([]);
   });
@@ -489,38 +526,6 @@ describe('generateDeviceCertificate', () => {
     await fsp.rm(tmpRoot, { recursive: true, force: true });
   });
 
-  async function writeOttrMintStub(options: {
-    certPem: string;
-    keyPem: string;
-    argsFile?: string;
-  }): Promise<void> {
-    const certFixture = path.join(tmpRoot, 'minted-cert.pem');
-    const keyFixture = path.join(tmpRoot, 'minted-key.pem');
-    await fsp.writeFile(certFixture, options.certPem);
-    await fsp.writeFile(keyFixture, options.keyPem);
-    const stubScript = path.join(tmpRoot, 'ottr-stub.cjs');
-    await fsp.writeFile(
-      stubScript,
-      [
-        "const fs = require('fs');",
-        ...(options.argsFile
-          ? [
-              `fs.writeFileSync(${JSON.stringify(options.argsFile)}, JSON.stringify(process.argv.slice(2)));`,
-            ]
-          : []),
-        `const certIdx = process.argv.indexOf('--certificate-path');`,
-        `const keyIdx = process.argv.indexOf('--private-key-path');`,
-        `fs.copyFileSync(${JSON.stringify(certFixture)}, process.argv[certIdx + 1]);`,
-        `fs.copyFileSync(${JSON.stringify(keyFixture)}, process.argv[keyIdx + 1]);`,
-      ].join('\n')
-    );
-    await fsp.writeFile(
-      path.join(tmpRoot, 'bin', 'ottr-cli'),
-      `#!/bin/sh\nexec "${process.execPath}" "${stubScript}" "$@"\n`,
-      { mode: 0o755 }
-    );
-  }
-
   it.each<[FacilitatorType, string]>([
     ['base', 'base-facilitators'],
     ['security-council', 'base-sc-facilitators'],
@@ -529,7 +534,7 @@ describe('generateDeviceCertificate', () => {
     async (facilitator, expectedGroup) => {
       const argsFile = path.join(tmpRoot, 'ottr-args.json');
       const minted = createSelfSignedCertificate({ sanUri: `ldap:///${expectedGroup}` });
-      await writeOttrMintStub({ ...minted, argsFile });
+      await writeOttrMintStub(tmpRoot, { ...minted, argsFile });
 
       const result = await generateDeviceCertificate(facilitator);
       const ottrDir = path.join(tmpRoot, '.ottr');
@@ -606,7 +611,7 @@ describe('generateDeviceCertificate', () => {
       notBefore: new Date(Date.now() - 120_000),
       notAfter: new Date(Date.now() - 60_000),
     });
-    await writeOttrMintStub(expired);
+    await writeOttrMintStub(tmpRoot, expired);
 
     await expect(generateDeviceCertificate(undefined)).rejects.toThrow(/expired at/i);
     expect(await fsp.readFile(path.join(ottrDir, 'device-certificate.pem'), 'utf8')).toBe(
@@ -638,7 +643,7 @@ describe('generateDeviceCertificate', () => {
       type: 'pkcs8',
       format: 'pem',
     }) as string;
-    await writeOttrMintStub({ certPem: minted.certPem, keyPem: otherKeyPem });
+    await writeOttrMintStub(tmpRoot, { certPem: minted.certPem, keyPem: otherKeyPem });
 
     await expect(generateDeviceCertificate(undefined)).rejects.toThrow(
       /private key does not match the device certificate/i

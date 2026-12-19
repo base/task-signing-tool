@@ -139,6 +139,19 @@ export function assertCertificateValid(cert: X509Certificate, nowMs: number = Da
   }
 }
 
+function validateDeviceCertificatePair(
+  certificate: X509Certificate,
+  keyPem: string,
+  role: TaskOriginRole
+): string {
+  assertCertificateValid(certificate);
+  const identity = parseIdentityForRole(certificate, role);
+  if (!certificate.checkPrivateKey(createPrivateKey(keyPem))) {
+    throw new Error('Private key does not match the device certificate.');
+  }
+  return identity;
+}
+
 function buildDeviceCertificateArgs(
   facilitator: FacilitatorType | undefined,
   certPath: string,
@@ -201,12 +214,7 @@ export async function generateDeviceCertificate(
       fs.readFile(stagedCertPath, { encoding: 'utf8', signal: options?.signal }),
       fs.readFile(stagedKeyPath, { encoding: 'utf8', signal: options?.signal }),
     ]);
-    const certificate = new X509Certificate(certPem);
-    assertCertificateValid(certificate);
-    const identity = parseIdentityForRole(certificate, role);
-    if (!certificate.checkPrivateKey(createPrivateKey(keyPem))) {
-      throw new Error('Generated private key does not match the device certificate.');
-    }
+    const identity = validateDeviceCertificatePair(new X509Certificate(certPem), keyPem, role);
 
     throwIfAborted(options?.signal, 'Device certificate generation was aborted.');
     await fs.rename(stagedCertPath, certPath);
@@ -308,9 +316,7 @@ export async function signTaskWithCert(
     return undefined;
   }
   const leafCertificate = new X509Certificate(new Uint8Array(certificateChain[0]));
-  if (!leafCertificate.checkPrivateKey(createPrivateKey(keyPem))) {
-    throw new Error('Private key does not match the leaf certificate.');
-  }
+  validateDeviceCertificatePair(leafCertificate, keyPem, role);
 
   assertTimestampAuthorityTrustedRoot();
 
