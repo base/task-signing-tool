@@ -9,7 +9,7 @@ import type { Signer, Signature } from '@sigstore/sign';
 import { bundleToJSON } from '@sigstore/bundle';
 import { pem as pemUtils } from '@sigstore/core';
 import { HashAlgorithm } from '@sigstore/protobuf-specs';
-import { isAbortError } from '@/lib/abort';
+import { createAbortError, isAbortError, throwIfAborted } from '@/lib/abort';
 import { runWithShutdownSignals } from '@/lib/shutdown-signals';
 import { runInteractiveCommand } from '@/lib/subprocess';
 import {
@@ -152,6 +152,7 @@ export async function generateDeviceCertificate(
   facilitator: FacilitatorType | undefined,
   options?: { signal?: AbortSignal }
 ): Promise<{ certPath: string; keyPath: string; identity: string }> {
+  throwIfAborted(options?.signal, 'Device certificate generation was aborted.');
   console.log('🔐 Generating device certificate...');
 
   const { certPath, keyPath } = getDefaultDeviceCertPaths();
@@ -174,7 +175,9 @@ export async function generateDeviceCertificate(
   // existing verification logic for the Base Task Signer Tool UI uses
   // the raw email address within the `taskOriginConfig` JSON block.
   const role = facilitatorToRole(facilitator);
-  const certificate = new X509Certificate(await fs.readFile(certPath, 'utf8'));
+  const certificate = new X509Certificate(
+    await fs.readFile(certPath, { encoding: 'utf8', signal: options?.signal })
+  );
   const identity = parseIdentityForRole(certificate, role);
   console.log(`  Identity: ${identity}`);
 
@@ -237,6 +240,38 @@ class DeviceCertificateSigner implements Signer {
   }
 }
 
+async function raceWithAbort<T>(
+  promise: Promise<T>,
+  signal: AbortSignal | undefined,
+  message: string
+): Promise<T> {
+  if (!signal) {
+    return promise;
+  }
+  throwIfAborted(signal, message);
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(
+        createAbortError(
+          message,
+          signal.reason !== undefined ? { cause: signal.reason } : undefined
+        )
+      );
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      value => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(value);
+      },
+      err => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
 /**
  * Signs a task folder using an existing certificate.
  * Returns the signature file path, or undefined if signing fails.
@@ -246,8 +281,12 @@ export async function signTaskWithCert(
   signatureDir: string,
   certPath: string,
   keyPath: string,
-  role: TaskOriginRole
+  role: TaskOriginRole,
+  options?: { signal?: AbortSignal }
 ): Promise<string | undefined> {
+  const signal = options?.signal;
+  throwIfAborted(signal, 'Task signing was aborted.');
+
   console.log('🔏 Signing task...');
   console.log(`  Task folder: ${taskFolderPath}`);
 
@@ -256,8 +295,9 @@ export async function signTaskWithCert(
 
   const tarball = await buildDeterministicTarballBuffer(taskFolderPath);
 
-  const keyPem = await fs.readFile(keyPath, 'utf8');
-  const certificateChainPem = await fs.readFile(certPath, 'utf8');
+  throwIfAborted(signal, 'Task signing was aborted.');
+  const keyPem = await fs.readFile(keyPath, { encoding: 'utf8', signal });
+  const certificateChainPem = await fs.readFile(certPath, { encoding: 'utf8', signal });
 
   const certificateChain = parseCertificateChainPEM(certificateChainPem);
   if (certificateChain.length === 0) {
@@ -273,7 +313,11 @@ export async function signTaskWithCert(
     witnesses: [new TSAWitness({ tsaBaseURL: TSA_BASE_URL })],
   });
 
-  const bundle = await bundler.create({ data: tarball });
+  const bundle = await raceWithAbort(
+    bundler.create({ data: tarball }),
+    signal,
+    'Task signing was aborted.'
+  );
 
   if (bundle.content.$case === 'messageSignature') {
     bundle.content.messageSignature.messageDigest = {
@@ -289,6 +333,7 @@ export async function signTaskWithCert(
   }
 
   const bundleJson = bundleToJSON(bundle);
+  throwIfAborted(signal, 'Task signing was aborted.');
   await fs.writeFile(signatureFileOut, JSON.stringify(bundleJson, null, 2));
 
   console.log(`  Signature: ${signatureFileOut}`);
@@ -330,7 +375,9 @@ export async function signTask(
     const { certPath, keyPath } = await generateDeviceCertificate(facilitator, {
       signal: options?.signal,
     });
-    return await signTaskWithCert(taskFolderPath, signatureDir, certPath, keyPath, role);
+    return await signTaskWithCert(taskFolderPath, signatureDir, certPath, keyPath, role, {
+      signal: options?.signal,
+    });
   } catch (error) {
     if (isAbortError(error)) {
       throw error;

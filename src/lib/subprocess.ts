@@ -1,10 +1,8 @@
 import { type ChildProcess, type StdioOptions, spawn } from 'child_process';
 import { createAbortError } from './abort';
-import { SHUTDOWN_SIGNALS } from './shutdown-signals';
 
 const DEFAULT_KILL_GRACE_MS = 5000;
-const INTERACTIVE_SIGNAL_SETTLE_MS = 100;
-const SHUTDOWN_SIGNAL_SET: ReadonlySet<NodeJS.Signals> = new Set(SHUTDOWN_SIGNALS);
+const DEFAULT_INTERACTIVE_ABORT_SETTLE_MS = 100;
 const OUTPUT_TAIL_CHARS = 2000;
 const DEFAULT_MAX_STDOUT_CHARS = 16 * 1024 * 1024;
 const DEFAULT_MAX_STDERR_CHARS = 1 * 1024 * 1024;
@@ -36,6 +34,7 @@ export type RunInteractiveCommandOptions = {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
   killGraceMs?: number;
+  abortSettleMs?: number;
   signal?: AbortSignal;
 };
 
@@ -173,7 +172,7 @@ type SpawnManagedChildOptions<T> = {
   timeoutMs?: number;
   killGraceMs: number;
   signal?: AbortSignal;
-  shutdownSignalSettleMs?: number;
+  abortSettleMs?: number;
   onSpawn?: (child: ChildProcess) => void;
   onHardKill?: (child: ChildProcess) => void;
   formatTerminationError: (reason: TerminationReason, abortCause?: unknown) => Error;
@@ -190,7 +189,7 @@ function spawnManagedChild<T>({
   timeoutMs,
   killGraceMs,
   signal,
-  shutdownSignalSettleMs,
+  abortSettleMs,
   onSpawn,
   onHardKill,
   formatTerminationError: makeTerminationError,
@@ -216,14 +215,14 @@ function spawnManagedChild<T>({
     let terminationReason: TerminationReason | null = null;
     let timeout: NodeJS.Timeout | undefined;
     let killTimeout: NodeJS.Timeout | undefined;
-    let signalSettleTimeout: NodeJS.Timeout | undefined;
+    let abortSettleTimeout: NodeJS.Timeout | undefined;
 
     const untrackChild = trackActiveChild(child, detached);
 
     const cleanup = () => {
       if (timeout) clearTimeout(timeout);
       if (killTimeout) clearTimeout(killTimeout);
-      if (signalSettleTimeout) clearTimeout(signalSettleTimeout);
+      if (abortSettleTimeout) clearTimeout(abortSettleTimeout);
       untrackChild();
       signal?.removeEventListener('abort', onAbort);
     };
@@ -283,22 +282,17 @@ function spawnManagedChild<T>({
         return;
       }
       // For non-detached interactive children, terminal Ctrl-C delivers SIGINT to both the
-      // child and this process concurrently; give the parent AbortSignal a brief window to
-      // fire if the child exited first.
-      if (
-        signal &&
-        shutdownSignalSettleMs &&
-        exitSignal !== null &&
-        SHUTDOWN_SIGNAL_SET.has(exitSignal)
-      ) {
+      // child and this process concurrently. Whether the child dies by signal or catches
+      // SIGINT and exits non-zero, give the parent AbortSignal a brief window to fire first.
+      if (signal && abortSettleMs && abortSettleMs > 0 && (code !== 0 || exitSignal !== null)) {
         if (timeout) clearTimeout(timeout);
         untrackChild();
-        signalSettleTimeout = setTimeout(() => {
+        abortSettleTimeout = setTimeout(() => {
           if (settled) return;
           settled = true;
           cleanup();
           resolve(buildResult(code, exitSignal));
-        }, shutdownSignalSettleMs);
+        }, abortSettleMs);
         return;
       }
       settled = true;
@@ -388,6 +382,7 @@ export function runInteractiveCommand({
   cwd,
   env = process.env,
   killGraceMs = DEFAULT_KILL_GRACE_MS,
+  abortSettleMs = DEFAULT_INTERACTIVE_ABORT_SETTLE_MS,
   signal,
 }: RunInteractiveCommandOptions): Promise<RunInteractiveCommandResult> {
   return spawnManagedChild({
@@ -399,7 +394,7 @@ export function runInteractiveCommand({
     detached: false,
     killGraceMs,
     signal,
-    shutdownSignalSettleMs: INTERACTIVE_SIGNAL_SETTLE_MS,
+    abortSettleMs,
     formatTerminationError: (_reason, abortCause) =>
       createAbortError(
         `Command "${command}" was aborted.`,

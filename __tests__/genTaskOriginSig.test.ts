@@ -11,6 +11,7 @@ import {
   verifyTaskOrigin,
   verifyAllSignatures,
   signTaskWithCert,
+  generateDeviceCertificate,
   assertTimestampAuthorityTrustedRoot,
   parseIdentityForRole,
   parseCertificateChainPEM,
@@ -18,6 +19,7 @@ import {
   FacilitatorType,
 } from '../scripts/genTaskOriginSig';
 import { buildDeterministicTarballBuffer } from '../src/lib/task-origin-validate';
+import { isAbortError } from '@/lib/abort';
 import {
   createSelfSignedCertificate,
   writeSelfSignedCertificate,
@@ -304,6 +306,84 @@ describe('signTaskWithCert', () => {
       cwdBefore
     );
   });
+
+  it('aborts before calling TSA or writing a signature when signal is already aborted', async () => {
+    const { keyPath, certPath } = writeSelfSignedCertificate(directory, {
+      sanUri: 'user:///test@example.com',
+    });
+    const taskFolder = path.join(directory, 'task');
+    await fsp.mkdir(path.join(taskFolder, 'lib'), { recursive: true });
+    await fsp.writeFile(path.join(taskFolder, 'task.json'), '{}');
+    const signatureDir = path.join(directory, 'signatures');
+    await fsp.mkdir(signatureDir);
+
+    const controller = new AbortController();
+    controller.abort(new Error('Received SIGTERM'));
+
+    let caught: unknown;
+    try {
+      await signTaskWithCert(taskFolder, signatureDir, certPath, keyPath, 'taskCreator', {
+        signal: controller.signal,
+      });
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(isAbortError(caught)).toBe(true);
+    expect(TSAWitness.prototype.testify).not.toHaveBeenCalled();
+    expect(await fsp.readdir(signatureDir)).toEqual([]);
+  });
+
+  it('aborts an in-flight TSA request without writing a signature file', async () => {
+    let resolveTsa!: (value: { rfc3161Timestamps: [] }) => void;
+    let markTsaCalled!: () => void;
+    const tsaCalled = new Promise<void>(resolve => {
+      markTsaCalled = resolve;
+    });
+    jest.spyOn(TSAWitness.prototype, 'testify').mockImplementation(() => {
+      markTsaCalled();
+      return new Promise(resolve => {
+        resolveTsa = resolve;
+      });
+    });
+
+    const { keyPath, certPath } = writeSelfSignedCertificate(directory, {
+      sanUri: 'user:///test@example.com',
+    });
+    const taskFolder = path.join(directory, 'task');
+    await fsp.mkdir(path.join(taskFolder, 'lib'), { recursive: true });
+    await fsp.writeFile(path.join(taskFolder, 'task.json'), '{}');
+    const signatureDir = path.join(directory, 'signatures');
+    await fsp.mkdir(signatureDir);
+
+    const controller = new AbortController();
+    const signPromise = signTaskWithCert(
+      taskFolder,
+      signatureDir,
+      certPath,
+      keyPath,
+      'taskCreator',
+      {
+        signal: controller.signal,
+      }
+    );
+    void signPromise.catch(() => {});
+
+    await tsaCalled;
+    controller.abort(new Error('Received SIGTERM'));
+
+    let caught: unknown;
+    try {
+      await signPromise;
+    } catch (err) {
+      caught = err;
+    }
+    resolveTsa({ rfc3161Timestamps: [] });
+    await new Promise(resolve => setImmediate(resolve));
+
+    expect(isAbortError(caught)).toBe(true);
+    expect(await fsp.readdir(signatureDir)).toEqual([]);
+  });
 });
 
 describe('assertTimestampAuthorityTrustedRoot', () => {
@@ -312,79 +392,126 @@ describe('assertTimestampAuthorityTrustedRoot', () => {
   });
 });
 
-describe('genTaskOriginSig CLI sign signal handling', () => {
-  it('aborts an in-flight ottr-cli run on SIGTERM and exits 143', async () => {
-    const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'gen-task-origin-sigterm-'));
-    const binDir = path.join(tmpRoot, 'bin');
-    const pidFile = path.join(tmpRoot, 'ottr.pid');
-    await fsp.mkdir(binDir, { recursive: true });
-    await fsp.writeFile(
-      path.join(binDir, 'ottr-cli'),
-      `#!/bin/sh\necho $$ > "${pidFile}.tmp" && mv "${pidFile}.tmp" "${pidFile}"\nexec sleep 60\n`,
-      { mode: 0o755 }
-    );
+describe('generateDeviceCertificate', () => {
+  let tmpRoot: string;
+  let origPath: string | undefined;
 
-    const child = spawn(
-      'node',
-      ['--import', 'tsx', GEN_TASK_ORIGIN_SIG_SCRIPT, 'sign', '--task-folder', VALID_TASK_FOLDER],
-      {
-        stdio: ['ignore', 'pipe', 'pipe'],
-        env: {
-          ...process.env,
-          PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ''}`,
-          HOME: tmpRoot,
-        },
-      }
-    );
-    let stderr = '';
-    child.stderr.setEncoding('utf8');
-    child.stderr.on('data', (chunk: string) => {
-      stderr += chunk;
-    });
-    const done = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(resolve => {
-      child.once('close', (code, signal) => resolve({ code, signal }));
-    });
-
-    let ottrPid: number | undefined;
-    try {
-      ottrPid = await waitForPidFile(pidFile, 15_000);
-      child.kill('SIGTERM');
-      const exit = await done;
-
-      expect(exit).toEqual({ code: 128 + os.constants.signals.SIGTERM, signal: null });
-      expect(stderr).toContain('Aborted by SIGTERM');
-      await expect(waitForProcessExit(ottrPid, 5_000)).resolves.toBe(true);
-    } finally {
-      if (ottrPid) {
-        try {
-          process.kill(ottrPid, 'SIGKILL');
-        } catch {
-          // Already terminated.
-        }
-      }
-      child.kill('SIGKILL');
-      await fsp.rm(tmpRoot, { recursive: true, force: true });
-    }
+  beforeEach(async () => {
+    tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'gen-device-cert-'));
+    await fsp.mkdir(path.join(tmpRoot, 'bin'), { recursive: true });
+    origPath = process.env.PATH;
+    process.env.PATH = `${path.join(tmpRoot, 'bin')}${path.delimiter}${origPath ?? ''}`;
+    jest.spyOn(os, 'homedir').mockReturnValue(tmpRoot);
+    jest.spyOn(console, 'log').mockImplementation(() => {});
   });
 
-  it('aborts cleanly on foreground process-group SIGINT and exits 130 without spurious errors', async () => {
-    const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'gen-task-origin-sigint-'));
+  afterEach(async () => {
+    if (origPath === undefined) {
+      delete process.env.PATH;
+    } else {
+      process.env.PATH = origPath;
+    }
+    jest.restoreAllMocks();
+    await fsp.rm(tmpRoot, { recursive: true, force: true });
+  });
+
+  it.each<[FacilitatorType, string]>([
+    ['base', 'base-facilitators'],
+    ['security-council', 'base-sc-facilitators'],
+  ])(
+    'passes --requested-sso-groups and explicit ~/.ottr paths for %s facilitator',
+    async (facilitator, expectedGroup) => {
+      const argsFile = path.join(tmpRoot, 'ottr-args.json');
+      const certFixture = path.join(tmpRoot, 'minted-cert.pem');
+      await fsp.writeFile(
+        certFixture,
+        createSelfSignedCertificate({ sanUri: `ldap:///${expectedGroup}` }).certPem
+      );
+      const stubScript = path.join(tmpRoot, 'ottr-stub.cjs');
+      await fsp.writeFile(
+        stubScript,
+        [
+          "const fs = require('fs');",
+          `fs.writeFileSync(${JSON.stringify(argsFile)}, JSON.stringify(process.argv.slice(2)));`,
+          `const certIdx = process.argv.indexOf('--certificate-path');`,
+          `const dest = process.argv[certIdx + 1];`,
+          `if (!dest.startsWith(${JSON.stringify(tmpRoot)})) throw new Error('unexpected cert dest: ' + dest);`,
+          `fs.copyFileSync(${JSON.stringify(certFixture)}, dest);`,
+        ].join('\n')
+      );
+      await fsp.writeFile(
+        path.join(tmpRoot, 'bin', 'ottr-cli'),
+        `#!/bin/sh\nexec "${process.execPath}" "${stubScript}" "$@"\n`,
+        { mode: 0o755 }
+      );
+
+      const result = await generateDeviceCertificate(facilitator);
+      const expectedCertPath = path.join(tmpRoot, '.ottr', 'device-certificate.pem');
+      const expectedKeyPath = path.join(tmpRoot, '.ottr', 'device-certificate-key.pem');
+
+      expect(result).toEqual({
+        certPath: expectedCertPath,
+        keyPath: expectedKeyPath,
+        identity: expectedGroup,
+      });
+      const capturedArgs = JSON.parse(await fsp.readFile(argsFile, 'utf8'));
+      expect(capturedArgs).toEqual([
+        'generate',
+        'device-certificate',
+        '--environment',
+        'production',
+        '--region',
+        'us-east-1',
+        '--extended-key-usage=CodeSigningCertificate',
+        '--certificate-path',
+        expectedCertPath,
+        '--private-key-path',
+        expectedKeyPath,
+        '--requested-sso-groups',
+        expectedGroup,
+      ]);
+    }
+  );
+
+  it('throws when ottr-cli exits with a non-zero code', async () => {
+    await fsp.writeFile(path.join(tmpRoot, 'bin', 'ottr-cli'), '#!/bin/sh\nexit 2\n', {
+      mode: 0o755,
+    });
+    await expect(generateDeviceCertificate(undefined)).rejects.toThrow(
+      'Device certificate generation failed with exit code 2'
+    );
+  });
+
+  it('throws when ottr-cli is terminated by an external signal', async () => {
+    await fsp.writeFile(path.join(tmpRoot, 'bin', 'ottr-cli'), '#!/bin/sh\nkill -TERM $$\n', {
+      mode: 0o755,
+    });
+    await expect(generateDeviceCertificate(undefined)).rejects.toThrow(
+      'Device certificate generation terminated by signal SIGTERM'
+    );
+  });
+});
+
+describe('genTaskOriginSig CLI sign signal handling', () => {
+  async function runSignSignalCase(options: {
+    prefix: string;
+    buildOttrStub: (pidFile: string) => string;
+    detached?: boolean;
+    sendSignal: (childPid: number) => void;
+  }): Promise<{ exit: { code: number | null; signal: NodeJS.Signals | null }; stderr: string }> {
+    const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), options.prefix));
     const binDir = path.join(tmpRoot, 'bin');
     const pidFile = path.join(tmpRoot, 'ottr.pid');
     await fsp.mkdir(binDir, { recursive: true });
-    await fsp.writeFile(
-      path.join(binDir, 'ottr-cli'),
-      `#!/bin/sh\necho $$ > "${pidFile}.tmp" && mv "${pidFile}.tmp" "${pidFile}"\nexec sleep 60\n`,
-      { mode: 0o755 }
-    );
+    await fsp.writeFile(path.join(binDir, 'ottr-cli'), options.buildOttrStub(pidFile), {
+      mode: 0o755,
+    });
 
-    // detached: true puts the CLI and its interactive ottr-cli child in a dedicated process
-    // group so process.kill(-child.pid, 'SIGINT') mirrors terminal Ctrl-C delivery to both.
     const child = spawn(
       'node',
       ['--import', 'tsx', GEN_TASK_ORIGIN_SIG_SCRIPT, 'sign', '--task-folder', VALID_TASK_FOLDER],
       {
-        detached: true,
+        detached: options.detached ?? false,
         stdio: ['ignore', 'pipe', 'pipe'],
         env: {
           ...process.env,
@@ -405,13 +532,10 @@ describe('genTaskOriginSig CLI sign signal handling', () => {
     let ottrPid: number | undefined;
     try {
       ottrPid = await waitForPidFile(pidFile, 15_000);
-      process.kill(-child.pid!, 'SIGINT');
+      options.sendSignal(child.pid!);
       const exit = await done;
-
-      expect(exit).toEqual({ code: 128 + os.constants.signals.SIGINT, signal: null });
-      expect(stderr).toContain('Aborted by SIGINT');
-      expect(stderr).not.toContain('Error:');
       await expect(waitForProcessExit(ottrPid, 5_000)).resolves.toBe(true);
+      return { exit, stderr };
     } finally {
       if (ottrPid) {
         try {
@@ -420,15 +544,59 @@ describe('genTaskOriginSig CLI sign signal handling', () => {
           // Already terminated.
         }
       }
-      if (child.pid) {
+      if (options.detached && child.pid) {
         try {
           process.kill(-child.pid, 'SIGKILL');
         } catch {
           // Already terminated.
         }
+      } else {
+        child.kill('SIGKILL');
       }
       await fsp.rm(tmpRoot, { recursive: true, force: true });
     }
+  }
+
+  it('aborts an in-flight ottr-cli run on SIGTERM and exits 143', async () => {
+    const { exit, stderr } = await runSignSignalCase({
+      prefix: 'gen-task-origin-sigterm-',
+      buildOttrStub: pidFile =>
+        `#!/bin/sh\necho $$ > "${pidFile}.tmp" && mv "${pidFile}.tmp" "${pidFile}"\nexec sleep 60\n`,
+      sendSignal: childPid => process.kill(childPid, 'SIGTERM'),
+    });
+
+    expect(exit).toEqual({ code: 128 + os.constants.signals.SIGTERM, signal: null });
+    expect(stderr).toContain('Aborted by SIGTERM');
+  });
+
+  it('aborts cleanly on foreground process-group SIGINT and exits 130 without spurious errors', async () => {
+    // detached: true puts the CLI and its interactive ottr-cli child in a dedicated process
+    // group so process.kill(-child.pid, 'SIGINT') mirrors terminal Ctrl-C delivery to both.
+    const { exit, stderr } = await runSignSignalCase({
+      prefix: 'gen-task-origin-sigint-',
+      detached: true,
+      buildOttrStub: pidFile =>
+        `#!/bin/sh\necho $$ > "${pidFile}.tmp" && mv "${pidFile}.tmp" "${pidFile}"\nexec sleep 60\n`,
+      sendSignal: childPid => process.kill(-childPid, 'SIGINT'),
+    });
+
+    expect(exit).toEqual({ code: 128 + os.constants.signals.SIGINT, signal: null });
+    expect(stderr).toContain('Aborted by SIGINT');
+    expect(stderr).not.toContain('Error:');
+  });
+
+  it('aborts cleanly on foreground SIGINT when ottr-cli traps SIGINT and exits non-zero', async () => {
+    const { exit, stderr } = await runSignSignalCase({
+      prefix: 'gen-task-origin-sigint-trap-',
+      detached: true,
+      buildOttrStub: pidFile =>
+        `#!/bin/sh\nexec "${process.execPath}" -e 'const fs = require("fs"); process.on("SIGINT", () => process.exit(130)); fs.writeFileSync(${JSON.stringify(`${pidFile}.tmp`)}, String(process.pid)); fs.renameSync(${JSON.stringify(`${pidFile}.tmp`)}, ${JSON.stringify(pidFile)}); setInterval(() => {}, 1000);'\n`,
+      sendSignal: childPid => process.kill(-childPid, 'SIGINT'),
+    });
+
+    expect(exit).toEqual({ code: 128 + os.constants.signals.SIGINT, signal: null });
+    expect(stderr).toContain('Aborted by SIGINT');
+    expect(stderr).not.toContain('Error:');
   });
 });
 

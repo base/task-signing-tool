@@ -437,20 +437,23 @@ describe('runInteractiveCommand', () => {
     }
   });
 
-  it('treats a shutdown-signal child exit as AbortError when AbortSignal fires right after close', async () => {
+  it('treats a shutdown-signal child exit as AbortError when AbortSignal fires after close', async () => {
     const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'interactive-sigint-race-'));
-    const readyFile = path.join(tempDir, 'ready');
+    const pidFile = path.join(tempDir, 'child.pid');
     const controller = new AbortController();
     const abortReason = new Error('Received SIGINT');
     try {
       const runPromise = runInteractiveCommand({
         command: '/bin/sh',
-        args: ['-c', 'touch "$1"; kill -INT $$', '_', readyFile],
+        args: ['-c', 'echo $$ > "$1.tmp" && mv "$1.tmp" "$1"; kill -INT $$', '_', pidFile],
         signal: controller.signal,
+        abortSettleMs: 2_000,
       });
       void runPromise.catch(() => {});
-      await waitForFile(readyFile);
-      await new Promise(resolve => setTimeout(resolve, 20));
+      const childPid = await waitForPidFile(pidFile);
+      await expect(waitForProcessExit(childPid)).resolves.toBe(true);
+      await new Promise(resolve => setTimeout(resolve, 25));
+      const abortedAt = Date.now();
       controller.abort(abortReason);
 
       let caught: unknown;
@@ -461,9 +464,56 @@ describe('runInteractiveCommand', () => {
       }
       expect(isAbortError(caught)).toBe(true);
       expect((caught as Error).cause).toBe(abortReason);
+      expect(Date.now() - abortedAt).toBeLessThan(500);
     } finally {
       await fs.rm(tempDir, { recursive: true, force: true });
     }
+  });
+
+  it('treats a non-zero child exit as AbortError when AbortSignal fires after close', async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'interactive-trapped-sigint-'));
+    const pidFile = path.join(tempDir, 'child.pid');
+    const controller = new AbortController();
+    const abortReason = new Error('Received SIGINT');
+    try {
+      const runPromise = runInteractiveCommand({
+        command: '/bin/sh',
+        args: ['-c', 'echo $$ > "$1.tmp" && mv "$1.tmp" "$1"; exit 130', '_', pidFile],
+        signal: controller.signal,
+        abortSettleMs: 2_000,
+      });
+      void runPromise.catch(() => {});
+      const childPid = await waitForPidFile(pidFile);
+      await expect(waitForProcessExit(childPid)).resolves.toBe(true);
+      await new Promise(resolve => setTimeout(resolve, 25));
+      const abortedAt = Date.now();
+      controller.abort(abortReason);
+
+      let caught: unknown;
+      try {
+        await runPromise;
+      } catch (err) {
+        caught = err;
+      }
+      expect(isAbortError(caught)).toBe(true);
+      expect((caught as Error).cause).toBe(abortReason);
+      expect(Date.now() - abortedAt).toBeLessThan(500);
+    } finally {
+      await fs.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('does not wait out abortSettleMs when the child exits cleanly with code 0', async () => {
+    const controller = new AbortController();
+    const startedAt = Date.now();
+    const result = await runInteractiveCommand({
+      command: '/bin/sh',
+      args: ['-c', 'exit 0'],
+      signal: controller.signal,
+      abortSettleMs: 5_000,
+    });
+    expect(result).toEqual({ code: 0, signal: null });
+    expect(Date.now() - startedAt).toBeLessThan(1_000);
   });
 
   it('resolves external shutdown signal when AbortSignal is provided but never aborts', async () => {
@@ -472,6 +522,7 @@ describe('runInteractiveCommand', () => {
       command: '/bin/sh',
       args: ['-c', 'kill -INT $$'],
       signal: controller.signal,
+      abortSettleMs: 50,
     });
     expect(result).toEqual({ code: null, signal: 'SIGINT' });
   });
