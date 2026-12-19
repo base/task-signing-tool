@@ -1,27 +1,37 @@
 import os from 'os';
 import path from 'path';
-import { readFileSync, writeFileSync, promises as fsp } from 'fs';
+import { readFileSync, promises as fsp } from 'fs';
 import { X509Certificate, generateKeyPairSync, createHash } from 'crypto';
 import { fileURLToPath } from 'url';
-import forge from 'node-forge';
+import { spawn } from 'child_process';
 import { HashAlgorithm } from '@sigstore/protobuf-specs';
-import { TSAWitness } from '@sigstore/sign';
 import { jest, describe, it, expect, beforeEach, afterEach } from '@jest/globals';
 import {
   verifyTaskOrigin,
   verifyAllSignatures,
   signTaskWithCert,
-  assertURIPrefix,
+  AbortableTSAWitness,
+  generateDeviceCertificate,
   assertTimestampAuthorityTrustedRoot,
-  parseIdentityFromCertificate,
+  assertCertificateValid,
+  parseIdentityForRole,
   parseCertificateChainPEM,
   resolveSignatureHash,
   FacilitatorType,
 } from '../scripts/genTaskOriginSig';
 import { buildDeterministicTarballBuffer } from '../src/lib/task-origin-validate';
+import { isAbortError } from '@/lib/abort';
+import {
+  createSelfSignedCertificate,
+  writeSelfSignedCertificate,
+} from '@/lib/__tests__/cert-helpers';
+import { startTestServer } from '@/lib/__tests__/http-helpers';
+import { waitForPidFile, waitForProcessExit } from '@/lib/__tests__/process-helpers';
+import type { TaskOriginRole } from '@/lib/types';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FIXTURES_DIR = path.resolve(__dirname, 'fixtures');
+const GEN_TASK_ORIGIN_SIG_SCRIPT = path.resolve(__dirname, '../scripts/genTaskOriginSig.ts');
 const VALID_TASK_FOLDER = path.join(FIXTURES_DIR, 'valid-task', 'config', 'chain1');
 const VALID_SIGNATURES_DIR = path.join(FIXTURES_DIR, 'signatures/valid');
 const INVALID_SIGNATURES_DIR = path.join(FIXTURES_DIR, 'signatures/invalid');
@@ -30,16 +40,76 @@ const MISSING_SIGNATURES_DIR = path.join(FIXTURES_DIR, 'signatures/missing');
 const TASK_CREATOR_EMAIL = 'alexis.williams.1@coinbase.com';
 const WRONG_TASK_CREATOR_EMAIL = 'test@test.com';
 
-describe('parseIdentityFromCertificate', () => {
-  it.each<[string, string]>([
-    ['creator-signature.json', TASK_CREATOR_EMAIL],
-    ['base-facilitator-signature.json', 'base-facilitators'],
-    ['base-sc-facilitator-signature.json', 'base-sc-facilitators'],
-  ])('strips the user:/// or ldap:/// scheme from %s', (fixtureFile, expectedIdentity) => {
+describe('parseIdentityForRole', () => {
+  it.each<[string, TaskOriginRole, string]>([
+    ['creator-signature.json', 'taskCreator', TASK_CREATOR_EMAIL],
+    ['base-facilitator-signature.json', 'baseFacilitator', 'base-facilitators'],
+    ['base-sc-facilitator-signature.json', 'securityCouncilFacilitator', 'base-sc-facilitators'],
+  ])('strips the expected SAN URI scheme from %s for %s', (fixtureFile, role, expectedIdentity) => {
     const certificate = parseEndEntityCertificate(path.join(VALID_SIGNATURES_DIR, fixtureFile));
-    const identity = parseIdentityFromCertificate(certificate);
+    expect(parseIdentityForRole(certificate, role)).toBe(expectedIdentity);
+  });
 
-    expect(identity).toBe(expectedIdentity);
+  it('rejects certificates whose SAN URI scheme does not match the role', () => {
+    const creatorCert = parseEndEntityCertificate(
+      path.join(VALID_SIGNATURES_DIR, 'creator-signature.json')
+    );
+    const facilitatorCert = parseEndEntityCertificate(
+      path.join(VALID_SIGNATURES_DIR, 'base-facilitator-signature.json')
+    );
+    expect(() => parseIdentityForRole(creatorCert, 'baseFacilitator')).toThrow(
+      'does not use the expected "ldap:///" scheme'
+    );
+    expect(() => parseIdentityForRole(facilitatorCert, 'taskCreator')).toThrow(
+      'does not use the expected "user:///" scheme'
+    );
+  });
+
+  it('rejects facilitator certificates whose LDAP group does not match the role', () => {
+    const baseCert = parseEndEntityCertificate(
+      path.join(VALID_SIGNATURES_DIR, 'base-facilitator-signature.json')
+    );
+    const scCert = parseEndEntityCertificate(
+      path.join(VALID_SIGNATURES_DIR, 'base-sc-facilitator-signature.json')
+    );
+    expect(() => parseIdentityForRole(baseCert, 'securityCouncilFacilitator')).toThrow(
+      'does not match expected group "base-sc-facilitators"'
+    );
+    expect(() => parseIdentityForRole(scCert, 'baseFacilitator')).toThrow(
+      'does not match expected group "base-facilitators"'
+    );
+  });
+
+  it('rejects certificates without a user:/// or ldap:/// SAN URI', () => {
+    const certificate = new X509Certificate(createSelfSignedCertificate().certPem);
+    expect(() => parseIdentityForRole(certificate, 'taskCreator')).toThrow();
+  });
+});
+
+describe('assertCertificateValid', () => {
+  it('accepts a certificate whose validity window includes now', () => {
+    const cert = new X509Certificate(createSelfSignedCertificate().certPem);
+    expect(() => assertCertificateValid(cert)).not.toThrow();
+  });
+
+  it('rejects an expired certificate', () => {
+    const cert = new X509Certificate(
+      createSelfSignedCertificate({
+        notBefore: new Date(Date.now() - 120_000),
+        notAfter: new Date(Date.now() - 60_000),
+      }).certPem
+    );
+    expect(() => assertCertificateValid(cert)).toThrow(/expired at/i);
+  });
+
+  it('rejects a not-yet-valid certificate', () => {
+    const cert = new X509Certificate(
+      createSelfSignedCertificate({
+        notBefore: new Date(Date.now() + 60_000),
+        notAfter: new Date(Date.now() + 120_000),
+      }).certPem
+    );
+    expect(() => assertCertificateValid(cert)).toThrow(/not valid until/i);
   });
 });
 
@@ -213,7 +283,9 @@ describe('signTaskWithCert', () => {
 
   beforeEach(async () => {
     directory = await fsp.mkdtemp(path.join(os.tmpdir(), 'sign-task-'));
-    jest.spyOn(TSAWitness.prototype, 'testify').mockResolvedValue({ rfc3161Timestamps: [] });
+    jest
+      .spyOn(AbortableTSAWitness.prototype, 'testify')
+      .mockResolvedValue({ rfc3161Timestamps: [] });
     jest.spyOn(console, 'log').mockImplementation(() => {});
     jest.spyOn(console, 'warn').mockImplementation(() => {});
     jest.spyOn(console, 'error').mockImplementation(() => {});
@@ -229,10 +301,9 @@ describe('signTaskWithCert', () => {
       name.startsWith('task-origin-')
     );
     const cwdBefore = (await fsp.readdir(process.cwd())).filter(name => name.endsWith('.tar'));
-    const { keyPath, certPath } = generateSelfSignedCertificate(
-      directory,
-      'user:///test@example.com'
-    );
+    const { keyPath, certPath } = writeSelfSignedCertificate(directory, {
+      sanUri: 'user:///test@example.com',
+    });
     const taskFolder = path.join(directory, 'task');
     await fsp.mkdir(path.join(taskFolder, 'lib'), { recursive: true });
     await fsp.writeFile(path.join(taskFolder, 'task.json'), '{}');
@@ -266,46 +337,266 @@ describe('signTaskWithCert', () => {
       cwdBefore
     );
   });
+
+  it('aborts before calling TSA or writing a signature when signal is already aborted', async () => {
+    const { keyPath, certPath } = writeSelfSignedCertificate(directory, {
+      sanUri: 'user:///test@example.com',
+    });
+    const taskFolder = path.join(directory, 'task');
+    await fsp.mkdir(path.join(taskFolder, 'lib'), { recursive: true });
+    await fsp.writeFile(path.join(taskFolder, 'task.json'), '{}');
+    const signatureDir = path.join(directory, 'signatures');
+    await fsp.mkdir(signatureDir);
+
+    const controller = new AbortController();
+    controller.abort(new Error('Received SIGTERM'));
+
+    let caught: unknown;
+    try {
+      await signTaskWithCert(taskFolder, signatureDir, certPath, keyPath, 'taskCreator', {
+        signal: controller.signal,
+      });
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(isAbortError(caught)).toBe(true);
+    expect(AbortableTSAWitness.prototype.testify).not.toHaveBeenCalled();
+    expect(await fsp.readdir(signatureDir)).toEqual([]);
+  });
+
+  it('aborts an in-flight TSA request without writing a signature file', async () => {
+    jest.restoreAllMocks();
+    jest.spyOn(console, 'log').mockImplementation(() => {});
+    jest.spyOn(console, 'warn').mockImplementation(() => {});
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    let markFetchCalled!: () => void;
+    const fetchCalled = new Promise<void>(resolve => {
+      markFetchCalled = resolve;
+    });
+    let receivedSignal: AbortSignal | null | undefined;
+    jest.spyOn(globalThis, 'fetch').mockImplementation((_input, init) => {
+      receivedSignal = init?.signal;
+      markFetchCalled();
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener(
+          'abort',
+          () => reject(init.signal?.reason ?? new Error('aborted')),
+          { once: true }
+        );
+      });
+    });
+
+    const { keyPath, certPath } = writeSelfSignedCertificate(directory, {
+      sanUri: 'user:///test@example.com',
+    });
+    const taskFolder = path.join(directory, 'task');
+    await fsp.mkdir(path.join(taskFolder, 'lib'), { recursive: true });
+    await fsp.writeFile(path.join(taskFolder, 'task.json'), '{}');
+    const signatureDir = path.join(directory, 'signatures');
+    await fsp.mkdir(signatureDir);
+
+    const controller = new AbortController();
+    const abortReason = new Error('Received SIGTERM');
+    const signPromise = signTaskWithCert(
+      taskFolder,
+      signatureDir,
+      certPath,
+      keyPath,
+      'taskCreator',
+      { signal: controller.signal }
+    );
+    void signPromise.catch(() => {});
+
+    await fetchCalled;
+    controller.abort(abortReason);
+
+    let caught: unknown;
+    try {
+      await signPromise;
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(receivedSignal?.aborted).toBe(true);
+    expect(isAbortError(caught)).toBe(true);
+    expect((caught as Error).cause).toBe(abortReason);
+    expect(await fsp.readdir(signatureDir)).toEqual([]);
+  });
 });
 
-describe('assertURIPrefix', () => {
-  let directory: string;
+describe('AbortableTSAWitness', () => {
+  const sampleContent = {
+    $case: 'messageSignature' as const,
+    messageSignature: {
+      signature: Buffer.from('test-signature-bytes'),
+      messageDigest: { algorithm: HashAlgorithm.SHA2_256, digest: Buffer.alloc(32) },
+    },
+  };
 
-  beforeEach(async () => {
-    directory = await fsp.mkdtemp(path.join(os.tmpdir(), 'assert-uri-'));
+  it('posts sha256 artifactHash and returns the raw RFC3161 timestamp bytes', async () => {
+    let receivedMethod: string | undefined;
+    let receivedContentType: string | undefined;
+    let receivedBody = '';
+    const expectedTimestamp = Buffer.from([0x30, 0x82, 0x01, 0x02]);
+    const server = await startTestServer((req, res) => {
+      receivedMethod = req.method;
+      receivedContentType = req.headers['content-type'];
+      req.setEncoding('utf8');
+      req.on('data', chunk => {
+        receivedBody += chunk;
+      });
+      req.on('end', () => {
+        res.writeHead(200, { 'Content-Type': 'application/timestamp-reply' });
+        res.end(expectedTimestamp);
+      });
+    });
+    try {
+      const witness = new AbortableTSAWitness(`${server.url}/api/v1/timestamp`);
+      const result = await witness.testify(sampleContent);
+      expect(receivedMethod).toBe('POST');
+      expect(receivedContentType).toBe('application/json');
+      expect(JSON.parse(receivedBody)).toEqual({
+        artifactHash: createHash('sha256')
+          .update(new Uint8Array(sampleContent.messageSignature.signature))
+          .digest('base64'),
+        hashAlgorithm: 'sha256',
+      });
+      expect(result).toEqual({
+        rfc3161Timestamps: [{ signedTimestamp: expectedTimestamp }],
+      });
+    } finally {
+      await server.close();
+    }
   });
 
-  afterEach(async () => {
-    await fsp.rm(directory, { recursive: true, force: true });
+  it('cancels an in-flight HTTP request and closes the socket when aborted', async () => {
+    let markRequestReceived!: () => void;
+    const requestReceived = new Promise<void>(resolve => {
+      markRequestReceived = resolve;
+    });
+    let markRequestClosed!: () => void;
+    const requestClosed = new Promise<void>(resolve => {
+      markRequestClosed = resolve;
+    });
+    const server = await startTestServer(req => {
+      req.on('close', () => markRequestClosed());
+      markRequestReceived();
+      // Intentionally keep the connection open until the client aborts.
+    });
+    try {
+      const controller = new AbortController();
+      const abortReason = new Error('Received SIGTERM');
+      const witness = new AbortableTSAWitness(`${server.url}/api/v1/timestamp`, {
+        signal: controller.signal,
+        timeoutMs: 30_000,
+      });
+      const promise = witness.testify(sampleContent);
+      void promise.catch(() => {});
+
+      await requestReceived;
+      controller.abort(abortReason);
+
+      let caught: unknown;
+      try {
+        await promise;
+      } catch (err) {
+        caught = err;
+      }
+      expect(isAbortError(caught)).toBe(true);
+      expect((caught as Error).cause).toBe(abortReason);
+      await requestClosed;
+    } finally {
+      await server.close();
+    }
   });
 
-  it('successfully asserts user:/// URI prefix for task creator', async () => {
-    const certPath = await writeFixtureLeafCertificate(
-      path.join(VALID_SIGNATURES_DIR, 'creator-signature.json'),
-      directory
-    );
-    await expect(assertURIPrefix(certPath, 'taskCreator')).resolves.toBeUndefined();
+  it('rejects with a timeout error when the TSA server does not respond in time', async () => {
+    const server = await startTestServer(() => {
+      // Intentionally never respond.
+    });
+    try {
+      const witness = new AbortableTSAWitness(`${server.url}/api/v1/timestamp`, {
+        timeoutMs: 75,
+      });
+      await expect(witness.testify(sampleContent)).rejects.toThrow(/timed out after 75ms/);
+    } finally {
+      await server.close();
+    }
   });
 
-  it('fails to assert user:/// URI prefix for facilitator role', async () => {
-    const certPath = await writeFixtureLeafCertificate(
-      path.join(VALID_SIGNATURES_DIR, 'creator-signature.json'),
-      directory
-    );
-    await expect(assertURIPrefix(certPath, 'baseFacilitator')).rejects.toThrow();
+  it('rejects with status details on non-2xx TSA responses', async () => {
+    const server = await startTestServer((_req, res) => {
+      res.writeHead(503, { 'Content-Type': 'text/plain' });
+      res.end('service unavailable');
+    });
+    try {
+      const witness = new AbortableTSAWitness(`${server.url}/api/v1/timestamp`);
+      await expect(witness.testify(sampleContent)).rejects.toThrow(
+        'TSA request failed with HTTP 503: service unavailable'
+      );
+    } finally {
+      await server.close();
+    }
   });
 
-  it('successfully asserts ldap:/// URI prefix for base facilitator', async () => {
-    const certPath = await writeFixtureLeafCertificate(
-      path.join(VALID_SIGNATURES_DIR, 'base-facilitator-signature.json'),
-      directory
-    );
-    await expect(assertURIPrefix(certPath, 'baseFacilitator')).resolves.toBeUndefined();
+  it('rejects an empty HTTP 200 TSA response', async () => {
+    const server = await startTestServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/timestamp-reply' });
+      res.end();
+    });
+    try {
+      const witness = new AbortableTSAWitness(`${server.url}/api/v1/timestamp`);
+      await expect(witness.testify(sampleContent)).rejects.toThrow(
+        'TSA returned an empty timestamp response.'
+      );
+    } finally {
+      await server.close();
+    }
   });
 
-  it('fails to assert certificate has no user:/// or ldap:/// URI prefix', async () => {
-    const { certPath } = generateSelfSignedCertificate(directory);
-    await expect(assertURIPrefix(certPath, 'taskCreator')).rejects.toThrow();
+  it('rejects oversized TSA responses exceeding the 1 MiB cap', async () => {
+    const server = await startTestServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/timestamp-reply' });
+      res.end(Buffer.alloc(1 * 1024 * 1024 + 1, 0x30));
+    });
+    try {
+      const witness = new AbortableTSAWitness(`${server.url}/api/v1/timestamp`);
+      await expect(witness.testify(sampleContent)).rejects.toThrow(/exceeded maximum allowed size/);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('rejects oversized chunked TSA responses without Content-Length', async () => {
+    const server = await startTestServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/timestamp-reply' });
+      res.write(Buffer.alloc(600 * 1024, 0x30));
+      res.end(Buffer.alloc(600 * 1024, 0x30));
+    });
+    try {
+      const witness = new AbortableTSAWitness(`${server.url}/api/v1/timestamp`);
+      await expect(witness.testify(sampleContent)).rejects.toThrow(/exceeded maximum allowed size/);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('rejects invalid timeoutMs values before making a request', async () => {
+    const witness = new AbortableTSAWitness('http://127.0.0.1:1/api/v1/timestamp', {
+      timeoutMs: 0,
+    });
+    await expect(witness.testify(sampleContent)).rejects.toThrow(RangeError);
+  });
+
+  it('rejects dsseEnvelope bundles that have no signature', async () => {
+    const witness = new AbortableTSAWitness('http://127.0.0.1:1/api/v1/timestamp');
+    await expect(
+      witness.testify({
+        $case: 'dsseEnvelope',
+        dsseEnvelope: { payload: Buffer.alloc(0), payloadType: 'text/plain', signatures: [] },
+      })
+    ).rejects.toThrow('Cannot timestamp bundle without a signature.');
   });
 });
 
@@ -315,50 +606,235 @@ describe('assertTimestampAuthorityTrustedRoot', () => {
   });
 });
 
+describe('generateDeviceCertificate', () => {
+  let tmpRoot: string;
+  let origPath: string | undefined;
+
+  beforeEach(async () => {
+    tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'gen-device-cert-'));
+    await fsp.mkdir(path.join(tmpRoot, 'bin'), { recursive: true });
+    origPath = process.env.PATH;
+    process.env.PATH = `${path.join(tmpRoot, 'bin')}${path.delimiter}${origPath ?? ''}`;
+    jest.spyOn(os, 'homedir').mockReturnValue(tmpRoot);
+    jest.spyOn(console, 'log').mockImplementation(() => {});
+  });
+
+  afterEach(async () => {
+    if (origPath === undefined) {
+      delete process.env.PATH;
+    } else {
+      process.env.PATH = origPath;
+    }
+    jest.restoreAllMocks();
+    await fsp.rm(tmpRoot, { recursive: true, force: true });
+  });
+
+  it.each<[FacilitatorType, string]>([
+    ['base', 'base-facilitators'],
+    ['security-council', 'base-sc-facilitators'],
+  ])(
+    'passes --requested-sso-groups and explicit ~/.ottr paths for %s facilitator',
+    async (facilitator, expectedGroup) => {
+      const argsFile = path.join(tmpRoot, 'ottr-args.json');
+      const certFixture = path.join(tmpRoot, 'minted-cert.pem');
+      await fsp.writeFile(
+        certFixture,
+        createSelfSignedCertificate({ sanUri: `ldap:///${expectedGroup}` }).certPem
+      );
+      const stubScript = path.join(tmpRoot, 'ottr-stub.cjs');
+      await fsp.writeFile(
+        stubScript,
+        [
+          "const fs = require('fs');",
+          `fs.writeFileSync(${JSON.stringify(argsFile)}, JSON.stringify(process.argv.slice(2)));`,
+          `const certIdx = process.argv.indexOf('--certificate-path');`,
+          `const dest = process.argv[certIdx + 1];`,
+          `if (!dest.startsWith(${JSON.stringify(tmpRoot)})) throw new Error('unexpected cert dest: ' + dest);`,
+          `fs.copyFileSync(${JSON.stringify(certFixture)}, dest);`,
+        ].join('\n')
+      );
+      await fsp.writeFile(
+        path.join(tmpRoot, 'bin', 'ottr-cli'),
+        `#!/bin/sh\nexec "${process.execPath}" "${stubScript}" "$@"\n`,
+        { mode: 0o755 }
+      );
+
+      const result = await generateDeviceCertificate(facilitator);
+      const expectedCertPath = path.join(tmpRoot, '.ottr', 'device-certificate.pem');
+      const expectedKeyPath = path.join(tmpRoot, '.ottr', 'device-certificate-key.pem');
+
+      expect(result).toEqual({
+        certPath: expectedCertPath,
+        keyPath: expectedKeyPath,
+        identity: expectedGroup,
+      });
+      const capturedArgs = JSON.parse(await fsp.readFile(argsFile, 'utf8'));
+      expect(capturedArgs).toEqual([
+        'generate',
+        'device-certificate',
+        '--environment',
+        'production',
+        '--region',
+        'us-east-1',
+        '--extended-key-usage=CodeSigningCertificate',
+        '--certificate-path',
+        expectedCertPath,
+        '--private-key-path',
+        expectedKeyPath,
+        '--requested-sso-groups',
+        expectedGroup,
+      ]);
+    }
+  );
+
+  it('throws when ottr-cli exits with a non-zero code', async () => {
+    await fsp.writeFile(path.join(tmpRoot, 'bin', 'ottr-cli'), '#!/bin/sh\nexit 2\n', {
+      mode: 0o755,
+    });
+    await expect(generateDeviceCertificate(undefined)).rejects.toThrow(
+      'Device certificate generation failed with exit code 2'
+    );
+  });
+
+  it('throws when ottr-cli is terminated by an external signal', async () => {
+    await fsp.writeFile(path.join(tmpRoot, 'bin', 'ottr-cli'), '#!/bin/sh\nkill -TERM $$\n', {
+      mode: 0o755,
+    });
+    await expect(generateDeviceCertificate(undefined)).rejects.toThrow(
+      'Device certificate generation terminated by signal SIGTERM'
+    );
+  });
+
+  it('throws when ottr-cli leaves an expired certificate at ~/.ottr', async () => {
+    const ottrDir = path.join(tmpRoot, '.ottr');
+    await fsp.mkdir(ottrDir, { recursive: true });
+    await fsp.writeFile(
+      path.join(ottrDir, 'device-certificate.pem'),
+      createSelfSignedCertificate({
+        sanUri: 'user:///stale@coinbase.com',
+        notBefore: new Date(Date.now() - 120_000),
+        notAfter: new Date(Date.now() - 60_000),
+      }).certPem
+    );
+    await fsp.writeFile(path.join(tmpRoot, 'bin', 'ottr-cli'), '#!/bin/sh\nexit 0\n', {
+      mode: 0o755,
+    });
+    await expect(generateDeviceCertificate(undefined)).rejects.toThrow(/expired at/i);
+  });
+});
+
+describe('genTaskOriginSig CLI sign signal handling', () => {
+  async function runSignSignalCase(options: {
+    prefix: string;
+    buildOttrStub: (pidFile: string) => string;
+    detached?: boolean;
+    sendSignal: (childPid: number) => void;
+  }): Promise<{ exit: { code: number | null; signal: NodeJS.Signals | null }; stderr: string }> {
+    const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), options.prefix));
+    const binDir = path.join(tmpRoot, 'bin');
+    const pidFile = path.join(tmpRoot, 'ottr.pid');
+    await fsp.mkdir(binDir, { recursive: true });
+    await fsp.writeFile(path.join(binDir, 'ottr-cli'), options.buildOttrStub(pidFile), {
+      mode: 0o755,
+    });
+
+    const child = spawn(
+      'node',
+      ['--import', 'tsx', GEN_TASK_ORIGIN_SIG_SCRIPT, 'sign', '--task-folder', VALID_TASK_FOLDER],
+      {
+        detached: options.detached ?? false,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: {
+          ...process.env,
+          PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ''}`,
+          HOME: tmpRoot,
+        },
+      }
+    );
+    let stderr = '';
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (chunk: string) => {
+      stderr += chunk;
+    });
+    const done = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(resolve => {
+      child.once('close', (code, signal) => resolve({ code, signal }));
+    });
+
+    let ottrPid: number | undefined;
+    try {
+      ottrPid = await waitForPidFile(pidFile, 15_000);
+      options.sendSignal(child.pid!);
+      const exit = await done;
+      await expect(waitForProcessExit(ottrPid, 5_000)).resolves.toBe(true);
+      return { exit, stderr };
+    } finally {
+      if (ottrPid) {
+        try {
+          process.kill(ottrPid, 'SIGKILL');
+        } catch {
+          // Already terminated.
+        }
+      }
+      if (options.detached && child.pid) {
+        try {
+          process.kill(-child.pid, 'SIGKILL');
+        } catch {
+          // Already terminated.
+        }
+      } else {
+        child.kill('SIGKILL');
+      }
+      await fsp.rm(tmpRoot, { recursive: true, force: true });
+    }
+  }
+
+  it('aborts an in-flight ottr-cli run on SIGTERM and exits 143', async () => {
+    const { exit, stderr } = await runSignSignalCase({
+      prefix: 'gen-task-origin-sigterm-',
+      buildOttrStub: pidFile =>
+        `#!/bin/sh\necho $$ > "${pidFile}.tmp" && mv "${pidFile}.tmp" "${pidFile}"\nexec sleep 60\n`,
+      sendSignal: childPid => process.kill(childPid, 'SIGTERM'),
+    });
+
+    expect(exit).toEqual({ code: 128 + os.constants.signals.SIGTERM, signal: null });
+    expect(stderr).toContain('Aborted by SIGTERM');
+  });
+
+  it('aborts cleanly on foreground process-group SIGINT and exits 130 without spurious errors', async () => {
+    // detached: true puts the CLI and its interactive ottr-cli child in a dedicated process
+    // group so process.kill(-child.pid, 'SIGINT') mirrors terminal Ctrl-C delivery to both.
+    const { exit, stderr } = await runSignSignalCase({
+      prefix: 'gen-task-origin-sigint-',
+      detached: true,
+      buildOttrStub: pidFile =>
+        `#!/bin/sh\necho $$ > "${pidFile}.tmp" && mv "${pidFile}.tmp" "${pidFile}"\nexec sleep 60\n`,
+      sendSignal: childPid => process.kill(-childPid, 'SIGINT'),
+    });
+
+    expect(exit).toEqual({ code: 128 + os.constants.signals.SIGINT, signal: null });
+    expect(stderr).toContain('Aborted by SIGINT');
+    expect(stderr).not.toContain('Error:');
+  });
+
+  it('aborts cleanly on foreground SIGINT when ottr-cli traps SIGINT and exits non-zero', async () => {
+    const { exit, stderr } = await runSignSignalCase({
+      prefix: 'gen-task-origin-sigint-trap-',
+      detached: true,
+      buildOttrStub: pidFile =>
+        `#!/bin/sh\nexec "${process.execPath}" -e 'const fs = require("fs"); const p = process.argv[1]; process.on("SIGINT", () => process.exit(130)); fs.writeFileSync(p + ".tmp", String(process.pid)); fs.renameSync(p + ".tmp", p); setInterval(() => {}, 1000);' "${pidFile}"\n`,
+      sendSignal: childPid => process.kill(-childPid, 'SIGINT'),
+    });
+
+    expect(exit).toEqual({ code: 128 + os.constants.signals.SIGINT, signal: null });
+    expect(stderr).toContain('Aborted by SIGINT');
+    expect(stderr).not.toContain('Error:');
+  });
+});
+
 function parseEndEntityCertificate(bundlePath: string): X509Certificate {
   const bundle = JSON.parse(readFileSync(bundlePath, 'utf8'));
   const rawBytes = bundle.verificationMaterial.x509CertificateChain.certificates[0].rawBytes;
   return new X509Certificate(new Uint8Array(Buffer.from(rawBytes, 'base64')));
-}
-
-// Self-Signed Certificate generated with RSA Key Pair, the default behavior
-// is to sign using a ECDSA P-384 Key but it is not supported with node-forge.
-function generateSelfSignedCertificate(
-  directory: string,
-  sanUri?: string
-): { keyPath: string; certPath: string } {
-  const keys = forge.pki.rsa.generateKeyPair(2048);
-  const cert = forge.pki.createCertificate();
-  cert.publicKey = keys.publicKey;
-  cert.serialNumber = '01';
-  cert.validity.notBefore = new Date();
-  cert.validity.notAfter = new Date(Date.now() + 24 * 60 * 60 * 1000);
-
-  const subject = [{ name: 'commonName', value: 'test-signer' }];
-  cert.setSubject(subject);
-  cert.setIssuer(subject); // Self-Signed
-  cert.setExtensions([
-    { name: 'basicConstraints', cA: false },
-    { name: 'keyUsage', digitalSignature: true },
-    {
-      name: 'subjectAltName',
-      altNames: [sanUri ? { type: 6, value: sanUri } : { type: 2, value: 'test-signer' }],
-    },
-  ]);
-  cert.sign(keys.privateKey, forge.md.sha256.create());
-
-  const keyPath = path.join(directory, 'key.pem');
-  const certPath = path.join(directory, 'certificate.pem');
-  writeFileSync(keyPath, forge.pki.privateKeyToPem(keys.privateKey));
-  writeFileSync(certPath, forge.pki.certificateToPem(cert));
-
-  return { keyPath, certPath };
-}
-
-async function writeFixtureLeafCertificate(bundlePath: string, directory: string): Promise<string> {
-  const certificatePath = path.join(directory, 'leaf.pem');
-  await fsp.writeFile(certificatePath, parseEndEntityCertificate(bundlePath).toString());
-  return certificatePath;
 }
 
 // Returns the full certificate chain from a Sigstore bundle as a PEM string,

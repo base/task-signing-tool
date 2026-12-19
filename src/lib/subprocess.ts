@@ -1,7 +1,8 @@
-import { type ChildProcess, spawn } from 'child_process';
+import { type ChildProcess, type StdioOptions, spawn } from 'child_process';
 import { createAbortError } from './abort';
 
 const DEFAULT_KILL_GRACE_MS = 5000;
+const DEFAULT_INTERACTIVE_ABORT_SETTLE_MS = 100;
 const OUTPUT_TAIL_CHARS = 2000;
 const DEFAULT_MAX_STDOUT_CHARS = 16 * 1024 * 1024;
 const DEFAULT_MAX_STDERR_CHARS = 1 * 1024 * 1024;
@@ -27,6 +28,22 @@ export type RunCommandResult = {
   signal: NodeJS.Signals | null;
 };
 
+export type RunInteractiveCommandOptions = {
+  command: string;
+  args?: readonly string[];
+  cwd?: string;
+  env?: NodeJS.ProcessEnv;
+  killGraceMs?: number;
+  /** Grace window (ms) after an abnormal exit to let a concurrent parent AbortSignal fire (default: 100). */
+  abortSettleMs?: number;
+  signal?: AbortSignal;
+};
+
+export type RunInteractiveCommandResult = {
+  code: number | null;
+  signal: NodeJS.Signals | null;
+};
+
 type TerminationReason = 'timeout' | 'abort';
 
 export class CommandTimeoutError extends Error {
@@ -36,8 +53,8 @@ export class CommandTimeoutError extends Error {
   }
 }
 
-function killProcessTree(child: ChildProcess, signal: NodeJS.Signals): void {
-  if (process.platform !== 'win32' && child.pid) {
+function killChild(child: ChildProcess, signal: NodeJS.Signals, detached: boolean): void {
+  if (detached && process.platform !== 'win32' && child.pid) {
     try {
       process.kill(-child.pid, signal);
       return;
@@ -52,20 +69,20 @@ function killProcessTree(child: ChildProcess, signal: NodeJS.Signals): void {
   }
 }
 
-const activeChildren = new Set<ChildProcess>();
+const activeChildren = new Map<ChildProcess, boolean>();
 
 function killAllActiveChildren(): void {
-  for (const child of activeChildren) {
-    killProcessTree(child, 'SIGKILL');
+  for (const [child, detached] of activeChildren) {
+    killChild(child, 'SIGKILL', detached);
   }
   activeChildren.clear();
 }
 
-function trackActiveChild(child: ChildProcess): () => void {
+function trackActiveChild(child: ChildProcess, detached: boolean): () => void {
   if (activeChildren.size === 0) {
     process.on('exit', killAllActiveChildren);
   }
-  activeChildren.add(child);
+  activeChildren.set(child, detached);
   return () => {
     if (!activeChildren.delete(child)) return;
     if (activeChildren.size === 0) {
@@ -146,6 +163,154 @@ function formatTerminationError(
   return new CommandTimeoutError(message);
 }
 
+type SpawnManagedChildOptions<T> = {
+  command: string;
+  args: readonly string[];
+  cwd?: string;
+  env?: NodeJS.ProcessEnv;
+  stdio: StdioOptions;
+  detached: boolean;
+  timeoutMs?: number;
+  killGraceMs: number;
+  signal?: AbortSignal;
+  abortSettleMs?: number;
+  onSpawn?: (child: ChildProcess) => void;
+  onHardKill?: (child: ChildProcess) => void;
+  formatTerminationError: (reason: TerminationReason, abortCause?: unknown) => Error;
+  buildResult: (code: number | null, signal: NodeJS.Signals | null) => T;
+};
+
+function spawnManagedChild<T>({
+  command,
+  args,
+  cwd,
+  env,
+  stdio,
+  detached,
+  timeoutMs,
+  killGraceMs,
+  signal,
+  abortSettleMs,
+  onSpawn,
+  onHardKill,
+  formatTerminationError: makeTerminationError,
+  buildResult,
+}: SpawnManagedChildOptions<T>): Promise<T> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(makeTerminationError('abort', signal.reason));
+      return;
+    }
+
+    const child = spawn(command, [...args], {
+      cwd,
+      env,
+      stdio,
+      detached,
+      shell: false,
+    });
+    onSpawn?.(child);
+
+    let settled = false;
+    let childClosed = false;
+    let terminationReason: TerminationReason | null = null;
+    let timeout: NodeJS.Timeout | undefined;
+    let killTimeout: NodeJS.Timeout | undefined;
+    let abortSettleTimeout: NodeJS.Timeout | undefined;
+
+    const untrackChild = trackActiveChild(child, detached);
+
+    const cleanup = () => {
+      if (timeout) clearTimeout(timeout);
+      if (killTimeout) clearTimeout(killTimeout);
+      if (abortSettleTimeout) clearTimeout(abortSettleTimeout);
+      untrackChild();
+      signal?.removeEventListener('abort', onAbort);
+    };
+
+    const rejectTerminated = (reason: TerminationReason) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(makeTerminationError(reason, reason === 'abort' ? signal?.reason : undefined));
+    };
+
+    const terminate = (reason: TerminationReason) => {
+      if (settled || terminationReason) return;
+      terminationReason = reason;
+      if (timeout) clearTimeout(timeout);
+      if (childClosed) {
+        rejectTerminated(reason);
+        return;
+      }
+      killChild(child, 'SIGTERM', detached);
+      killTimeout = setTimeout(() => {
+        if (settled) return;
+        killChild(child, 'SIGKILL', detached);
+        onHardKill?.(child);
+        rejectTerminated(reason);
+      }, killGraceMs);
+    };
+
+    const onAbort = () => terminate('abort');
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    if (timeoutMs !== undefined) {
+      timeout = setTimeout(() => {
+        terminate('timeout');
+      }, timeoutMs);
+    }
+
+    child.on('error', err => {
+      if (settled) return;
+      if (terminationReason) {
+        rejectTerminated(terminationReason);
+        return;
+      }
+      if (signal?.aborted) {
+        rejectTerminated('abort');
+        return;
+      }
+      settled = true;
+      cleanup();
+      reject(new Error(`Failed to start "${command}": ${err.message}`, { cause: err }));
+    });
+
+    child.on('close', (code, exitSignal) => {
+      if (settled) return;
+      childClosed = true;
+      if (terminationReason) {
+        if (detached) {
+          killChild(child, 'SIGKILL', detached);
+        }
+        rejectTerminated(terminationReason);
+        return;
+      }
+      if (signal?.aborted) {
+        rejectTerminated('abort');
+        return;
+      }
+      // For non-detached interactive children, terminal Ctrl-C delivers SIGINT to both the
+      // child and this process concurrently. Whether the child dies by signal or catches
+      // SIGINT and exits non-zero, give the parent AbortSignal a brief window to fire first.
+      if (signal && abortSettleMs && abortSettleMs > 0 && (code !== 0 || exitSignal !== null)) {
+        if (timeout) clearTimeout(timeout);
+        untrackChild();
+        abortSettleTimeout = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          resolve(buildResult(code, exitSignal));
+        }, abortSettleMs);
+        return;
+      }
+      settled = true;
+      cleanup();
+      resolve(buildResult(code, exitSignal));
+    });
+  });
+}
+
 /**
  * Spawns a command in its own process group (on POSIX) with bounded in-memory output,
  * AbortSignal cancellation, timeout escalation (SIGTERM -> SIGKILL + pipe destruction),
@@ -168,104 +333,87 @@ export function runCommand({
   maxStdoutChars = DEFAULT_MAX_STDOUT_CHARS,
   maxStderrChars = DEFAULT_MAX_STDERR_CHARS,
 }: RunCommandOptions): Promise<RunCommandResult> {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(formatTerminationError(command, timeoutMs, 'abort', '', '', signal.reason));
-      return;
-    }
+  const stdout = new BoundedBuffer(maxStdoutChars);
+  const stderr = new BoundedBuffer(maxStderrChars);
 
-    const child = spawn(command, args, {
-      cwd,
-      env,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      detached: process.platform !== 'win32',
-      shell: false,
-    });
-
-    const stdout = new BoundedBuffer(maxStdoutChars);
-    const stderr = new BoundedBuffer(maxStderrChars);
-    let settled = false;
-    let terminationReason: TerminationReason | null = null;
-    let killTimeout: NodeJS.Timeout | undefined;
-
-    const untrackChild = trackActiveChild(child);
-    const onAbort = () => terminate('abort');
-    signal?.addEventListener('abort', onAbort, { once: true });
-
-    const cleanup = () => {
-      clearTimeout(timeout);
-      if (killTimeout) clearTimeout(killTimeout);
-      untrackChild();
-      signal?.removeEventListener('abort', onAbort);
-    };
-
-    const rejectTerminated = (reason: TerminationReason) => {
-      if (settled) return;
-      settled = true;
-      cleanup();
-      reject(
-        formatTerminationError(
-          command,
-          timeoutMs,
-          reason,
-          stdout.tail(OUTPUT_TAIL_CHARS),
-          stderr.tail(OUTPUT_TAIL_CHARS),
-          reason === 'abort' ? signal?.reason : undefined
-        )
-      );
-    };
-
-    const terminate = (reason: TerminationReason) => {
-      if (settled || terminationReason) return;
-      terminationReason = reason;
-      clearTimeout(timeout);
-      killProcessTree(child, 'SIGTERM');
-      killTimeout = setTimeout(() => {
-        if (settled) return;
-        killProcessTree(child, 'SIGKILL');
-        child.stdout?.destroy();
-        child.stderr?.destroy();
-        rejectTerminated(reason);
-      }, killGraceMs);
-    };
-
-    const timeout = setTimeout(() => {
-      terminate('timeout');
-    }, timeoutMs);
-
-    child.stdout.setEncoding('utf8');
-    child.stderr.setEncoding('utf8');
-    child.stdout.on('data', (chunk: string) => {
-      stdout.append(chunk);
-    });
-    child.stderr.on('data', (chunk: string) => {
-      stderr.append(chunk);
-    });
-
-    child.on('error', err => {
-      cleanup();
-      if (settled) return;
-      settled = true;
-      reject(new Error(`Failed to start "${command}": ${err.message}`, { cause: err }));
-    });
-
-    child.on('close', (code, exitSignal) => {
-      if (settled) return;
-      if (terminationReason) {
-        killProcessTree(child, 'SIGKILL');
-        rejectTerminated(terminationReason);
-        return;
-      }
-      settled = true;
-      cleanup();
-      resolve({
-        stdout: stdout.toString(),
-        stderr: stderr.toString(),
-        stdoutTruncated: stdout.truncated,
-        stderrTruncated: stderr.truncated,
-        code,
-        signal: exitSignal,
+  return spawnManagedChild({
+    command,
+    args,
+    cwd,
+    env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    detached: process.platform !== 'win32',
+    timeoutMs,
+    killGraceMs,
+    signal,
+    onSpawn: child => {
+      child.stdout?.setEncoding('utf8');
+      child.stderr?.setEncoding('utf8');
+      child.stdout?.on('data', (chunk: string) => {
+        stdout.append(chunk);
       });
-    });
+      child.stderr?.on('data', (chunk: string) => {
+        stderr.append(chunk);
+      });
+    },
+    onHardKill: child => {
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+    },
+    formatTerminationError: (reason, abortCause) =>
+      formatTerminationError(
+        command,
+        timeoutMs,
+        reason,
+        stdout.tail(OUTPUT_TAIL_CHARS),
+        stderr.tail(OUTPUT_TAIL_CHARS),
+        abortCause
+      ),
+    buildResult: (code, exitSignal) => ({
+      stdout: stdout.toString(),
+      stderr: stderr.toString(),
+      stdoutTruncated: stdout.truncated,
+      stderrTruncated: stderr.truncated,
+      code,
+      signal: exitSignal,
+    }),
+  });
+}
+
+/**
+ * Spawns an interactive command with inherited stdio (`shell: false`, `detached: false`),
+ * AbortSignal cancellation (`SIGTERM` -> `SIGKILL` after `killGraceMs`), and best-effort
+ * cleanup on process exit so a repeat shutdown signal does not orphan the child.
+ *
+ * Because a non-detached child shares the foreground process group, terminal Ctrl-C delivers
+ * SIGINT to parent and child concurrently. When `signal` is provided and the child exits
+ * abnormally (non-zero code or signal death), resolution waits up to `abortSettleMs`
+ * (default 100ms) so a concurrent parent abort resolves as an `AbortError` instead of a child error.
+ */
+export function runInteractiveCommand({
+  command,
+  args = [],
+  cwd,
+  env = process.env,
+  killGraceMs = DEFAULT_KILL_GRACE_MS,
+  abortSettleMs = DEFAULT_INTERACTIVE_ABORT_SETTLE_MS,
+  signal,
+}: RunInteractiveCommandOptions): Promise<RunInteractiveCommandResult> {
+  return spawnManagedChild({
+    command,
+    args,
+    cwd,
+    env,
+    stdio: 'inherit',
+    detached: false,
+    killGraceMs,
+    signal,
+    abortSettleMs,
+    formatTerminationError: (_reason, abortCause) =>
+      createAbortError(
+        `Command "${command}" was aborted.`,
+        abortCause !== undefined ? { cause: abortCause } : undefined
+      ),
+    buildResult: (code, exitSignal) => ({ code, signal: exitSignal }),
   });
 }
