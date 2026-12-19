@@ -5,12 +5,12 @@ import { X509Certificate, generateKeyPairSync, createHash } from 'crypto';
 import { fileURLToPath } from 'url';
 import { spawn } from 'child_process';
 import { HashAlgorithm } from '@sigstore/protobuf-specs';
+import { TSAWitness } from '@sigstore/sign';
 import { jest, describe, it, expect, beforeEach, afterEach } from '@jest/globals';
 import {
   verifyTaskOrigin,
   verifyAllSignatures,
   signTaskWithCert,
-  AbortableTSAWitness,
   generateDeviceCertificate,
   assertTimestampAuthorityTrustedRoot,
   assertCertificateValid,
@@ -25,7 +25,6 @@ import {
   createSelfSignedCertificate,
   writeSelfSignedCertificate,
 } from '@/lib/__tests__/cert-helpers';
-import { startTestServer } from '@/lib/__tests__/http-helpers';
 import { waitForPidFile, waitForProcessExit } from '@/lib/__tests__/process-helpers';
 import type { TaskOriginRole } from '@/lib/types';
 
@@ -102,14 +101,26 @@ describe('assertCertificateValid', () => {
     expect(() => assertCertificateValid(cert)).toThrow(/expired at/i);
   });
 
-  it('rejects a not-yet-valid certificate', () => {
+  it('accepts a freshly issued certificate whose notBefore is slightly ahead within clock skew', () => {
+    const nowMs = Date.now();
     const cert = new X509Certificate(
       createSelfSignedCertificate({
-        notBefore: new Date(Date.now() + 60_000),
-        notAfter: new Date(Date.now() + 120_000),
+        notBefore: new Date(nowMs + 30_000),
+        notAfter: new Date(nowMs + 24 * 60 * 60 * 1000),
       }).certPem
     );
-    expect(() => assertCertificateValid(cert)).toThrow(/not valid until/i);
+    expect(() => assertCertificateValid(cert, nowMs)).not.toThrow();
+  });
+
+  it('rejects a not-yet-valid certificate beyond clock-skew tolerance', () => {
+    const nowMs = Date.now();
+    const cert = new X509Certificate(
+      createSelfSignedCertificate({
+        notBefore: new Date(nowMs + 120_000),
+        notAfter: new Date(nowMs + 240_000),
+      }).certPem
+    );
+    expect(() => assertCertificateValid(cert, nowMs)).toThrow(/not valid until/i);
   });
 });
 
@@ -283,9 +294,7 @@ describe('signTaskWithCert', () => {
 
   beforeEach(async () => {
     directory = await fsp.mkdtemp(path.join(os.tmpdir(), 'sign-task-'));
-    jest
-      .spyOn(AbortableTSAWitness.prototype, 'testify')
-      .mockResolvedValue({ rfc3161Timestamps: [] });
+    jest.spyOn(TSAWitness.prototype, 'testify').mockResolvedValue({ rfc3161Timestamps: [] });
     jest.spyOn(console, 'log').mockImplementation(() => {});
     jest.spyOn(console, 'warn').mockImplementation(() => {});
     jest.spyOn(console, 'error').mockImplementation(() => {});
@@ -361,29 +370,20 @@ describe('signTaskWithCert', () => {
     }
 
     expect(isAbortError(caught)).toBe(true);
-    expect(AbortableTSAWitness.prototype.testify).not.toHaveBeenCalled();
+    expect(TSAWitness.prototype.testify).not.toHaveBeenCalled();
     expect(await fsp.readdir(signatureDir)).toEqual([]);
   });
 
-  it('aborts an in-flight TSA request without writing a signature file', async () => {
-    jest.restoreAllMocks();
-    jest.spyOn(console, 'log').mockImplementation(() => {});
-    jest.spyOn(console, 'warn').mockImplementation(() => {});
-    jest.spyOn(console, 'error').mockImplementation(() => {});
-    let markFetchCalled!: () => void;
-    const fetchCalled = new Promise<void>(resolve => {
-      markFetchCalled = resolve;
+  it('aborts without writing a signature file when aborted during an in-flight TSA request', async () => {
+    let markTestifyCalled!: () => void;
+    const testifyCalled = new Promise<void>(resolve => {
+      markTestifyCalled = resolve;
     });
-    let receivedSignal: AbortSignal | null | undefined;
-    jest.spyOn(globalThis, 'fetch').mockImplementation((_input, init) => {
-      receivedSignal = init?.signal;
-      markFetchCalled();
-      return new Promise((_resolve, reject) => {
-        init?.signal?.addEventListener(
-          'abort',
-          () => reject(init.signal?.reason ?? new Error('aborted')),
-          { once: true }
-        );
+    let resolveTestify!: (value: { rfc3161Timestamps: [] }) => void;
+    jest.spyOn(TSAWitness.prototype, 'testify').mockImplementation(() => {
+      markTestifyCalled();
+      return new Promise(resolve => {
+        resolveTestify = resolve;
       });
     });
 
@@ -408,8 +408,9 @@ describe('signTaskWithCert', () => {
     );
     void signPromise.catch(() => {});
 
-    await fetchCalled;
+    await testifyCalled;
     controller.abort(abortReason);
+    resolveTestify({ rfc3161Timestamps: [] });
 
     let caught: unknown;
     try {
@@ -418,185 +419,9 @@ describe('signTaskWithCert', () => {
       caught = err;
     }
 
-    expect(receivedSignal?.aborted).toBe(true);
     expect(isAbortError(caught)).toBe(true);
     expect((caught as Error).cause).toBe(abortReason);
     expect(await fsp.readdir(signatureDir)).toEqual([]);
-  });
-});
-
-describe('AbortableTSAWitness', () => {
-  const sampleContent = {
-    $case: 'messageSignature' as const,
-    messageSignature: {
-      signature: Buffer.from('test-signature-bytes'),
-      messageDigest: { algorithm: HashAlgorithm.SHA2_256, digest: Buffer.alloc(32) },
-    },
-  };
-
-  it('posts sha256 artifactHash and returns the raw RFC3161 timestamp bytes', async () => {
-    let receivedMethod: string | undefined;
-    let receivedContentType: string | undefined;
-    let receivedBody = '';
-    const expectedTimestamp = Buffer.from([0x30, 0x82, 0x01, 0x02]);
-    const server = await startTestServer((req, res) => {
-      receivedMethod = req.method;
-      receivedContentType = req.headers['content-type'];
-      req.setEncoding('utf8');
-      req.on('data', chunk => {
-        receivedBody += chunk;
-      });
-      req.on('end', () => {
-        res.writeHead(200, { 'Content-Type': 'application/timestamp-reply' });
-        res.end(expectedTimestamp);
-      });
-    });
-    try {
-      const witness = new AbortableTSAWitness(`${server.url}/api/v1/timestamp`);
-      const result = await witness.testify(sampleContent);
-      expect(receivedMethod).toBe('POST');
-      expect(receivedContentType).toBe('application/json');
-      expect(JSON.parse(receivedBody)).toEqual({
-        artifactHash: createHash('sha256')
-          .update(new Uint8Array(sampleContent.messageSignature.signature))
-          .digest('base64'),
-        hashAlgorithm: 'sha256',
-      });
-      expect(result).toEqual({
-        rfc3161Timestamps: [{ signedTimestamp: expectedTimestamp }],
-      });
-    } finally {
-      await server.close();
-    }
-  });
-
-  it('cancels an in-flight HTTP request and closes the socket when aborted', async () => {
-    let markRequestReceived!: () => void;
-    const requestReceived = new Promise<void>(resolve => {
-      markRequestReceived = resolve;
-    });
-    let markRequestClosed!: () => void;
-    const requestClosed = new Promise<void>(resolve => {
-      markRequestClosed = resolve;
-    });
-    const server = await startTestServer(req => {
-      req.on('close', () => markRequestClosed());
-      markRequestReceived();
-      // Intentionally keep the connection open until the client aborts.
-    });
-    try {
-      const controller = new AbortController();
-      const abortReason = new Error('Received SIGTERM');
-      const witness = new AbortableTSAWitness(`${server.url}/api/v1/timestamp`, {
-        signal: controller.signal,
-        timeoutMs: 30_000,
-      });
-      const promise = witness.testify(sampleContent);
-      void promise.catch(() => {});
-
-      await requestReceived;
-      controller.abort(abortReason);
-
-      let caught: unknown;
-      try {
-        await promise;
-      } catch (err) {
-        caught = err;
-      }
-      expect(isAbortError(caught)).toBe(true);
-      expect((caught as Error).cause).toBe(abortReason);
-      await requestClosed;
-    } finally {
-      await server.close();
-    }
-  });
-
-  it('rejects with a timeout error when the TSA server does not respond in time', async () => {
-    const server = await startTestServer(() => {
-      // Intentionally never respond.
-    });
-    try {
-      const witness = new AbortableTSAWitness(`${server.url}/api/v1/timestamp`, {
-        timeoutMs: 75,
-      });
-      await expect(witness.testify(sampleContent)).rejects.toThrow(/timed out after 75ms/);
-    } finally {
-      await server.close();
-    }
-  });
-
-  it('rejects with status details on non-2xx TSA responses', async () => {
-    const server = await startTestServer((_req, res) => {
-      res.writeHead(503, { 'Content-Type': 'text/plain' });
-      res.end('service unavailable');
-    });
-    try {
-      const witness = new AbortableTSAWitness(`${server.url}/api/v1/timestamp`);
-      await expect(witness.testify(sampleContent)).rejects.toThrow(
-        'TSA request failed with HTTP 503: service unavailable'
-      );
-    } finally {
-      await server.close();
-    }
-  });
-
-  it('rejects an empty HTTP 200 TSA response', async () => {
-    const server = await startTestServer((_req, res) => {
-      res.writeHead(200, { 'Content-Type': 'application/timestamp-reply' });
-      res.end();
-    });
-    try {
-      const witness = new AbortableTSAWitness(`${server.url}/api/v1/timestamp`);
-      await expect(witness.testify(sampleContent)).rejects.toThrow(
-        'TSA returned an empty timestamp response.'
-      );
-    } finally {
-      await server.close();
-    }
-  });
-
-  it('rejects oversized TSA responses exceeding the 1 MiB cap', async () => {
-    const server = await startTestServer((_req, res) => {
-      res.writeHead(200, { 'Content-Type': 'application/timestamp-reply' });
-      res.end(Buffer.alloc(1 * 1024 * 1024 + 1, 0x30));
-    });
-    try {
-      const witness = new AbortableTSAWitness(`${server.url}/api/v1/timestamp`);
-      await expect(witness.testify(sampleContent)).rejects.toThrow(/exceeded maximum allowed size/);
-    } finally {
-      await server.close();
-    }
-  });
-
-  it('rejects oversized chunked TSA responses without Content-Length', async () => {
-    const server = await startTestServer((_req, res) => {
-      res.writeHead(200, { 'Content-Type': 'application/timestamp-reply' });
-      res.write(Buffer.alloc(600 * 1024, 0x30));
-      res.end(Buffer.alloc(600 * 1024, 0x30));
-    });
-    try {
-      const witness = new AbortableTSAWitness(`${server.url}/api/v1/timestamp`);
-      await expect(witness.testify(sampleContent)).rejects.toThrow(/exceeded maximum allowed size/);
-    } finally {
-      await server.close();
-    }
-  });
-
-  it('rejects invalid timeoutMs values before making a request', async () => {
-    const witness = new AbortableTSAWitness('http://127.0.0.1:1/api/v1/timestamp', {
-      timeoutMs: 0,
-    });
-    await expect(witness.testify(sampleContent)).rejects.toThrow(RangeError);
-  });
-
-  it('rejects dsseEnvelope bundles that have no signature', async () => {
-    const witness = new AbortableTSAWitness('http://127.0.0.1:1/api/v1/timestamp');
-    await expect(
-      witness.testify({
-        $case: 'dsseEnvelope',
-        dsseEnvelope: { payload: Buffer.alloc(0), payloadType: 'text/plain', signatures: [] },
-      })
-    ).rejects.toThrow('Cannot timestamp bundle without a signature.');
   });
 });
 

@@ -4,18 +4,12 @@ import { fileURLToPath } from 'url';
 import { parseArgs } from 'node:util';
 import { promises as fs, realpathSync } from 'fs';
 import { X509Certificate, createSign, createHash, createPrivateKey } from 'crypto';
-import { MessageSignatureBundleBuilder } from '@sigstore/sign';
-import type {
-  Signer,
-  Signature,
-  SignatureBundle,
-  VerificationMaterial,
-  Witness,
-} from '@sigstore/sign';
+import { MessageSignatureBundleBuilder, TSAWitness } from '@sigstore/sign';
+import type { Signer, Signature } from '@sigstore/sign';
 import { bundleToJSON } from '@sigstore/bundle';
 import { pem as pemUtils } from '@sigstore/core';
 import { HashAlgorithm } from '@sigstore/protobuf-specs';
-import { createAbortError, isAbortError, throwIfAborted } from '@/lib/abort';
+import { isAbortError, throwIfAborted } from '@/lib/abort';
 import { runWithShutdownSignals } from '@/lib/shutdown-signals';
 import { runInteractiveCommand } from '@/lib/subprocess';
 import {
@@ -31,10 +25,9 @@ import type { TaskOriginRole } from '@/lib/types';
 
 const TSA_BASE_URL = 'https://timestamp.sigstore.dev';
 const TSA_TIMESTAMP_PATH = '/api/v1/timestamp';
-const DEFAULT_TSA_TIMEOUT_MS = 30_000;
-const MAX_TSA_TIMEOUT_MS = 2_147_483_647;
-const MAX_TSA_RESPONSE_BYTES = 1 * 1024 * 1024;
-const MAX_TSA_ERROR_BODY_BYTES = 16 * 1024;
+const TSA_TIMEOUT_MS = 30_000;
+// OTTR issues device certs without backdating notBefore; allow small local clock lag behind the CA.
+const CERT_NOT_BEFORE_CLOCK_SKEW_MS = 60_000;
 
 const DEVICE_CERT = 'device-certificate.pem';
 const DEVICE_CERT_KEY = 'device-certificate-key.pem';
@@ -138,7 +131,7 @@ export function assertCertificateValid(cert: X509Certificate, nowMs: number = Da
   if (!Number.isFinite(validFromMs) || !Number.isFinite(validToMs)) {
     throw new Error('Device certificate has an invalid validity window.');
   }
-  if (nowMs < validFromMs) {
+  if (nowMs + CERT_NOT_BEFORE_CLOCK_SKEW_MS < validFromMs) {
     throw new Error(`Device certificate is not valid until ${cert.validFrom}.`);
   }
   if (nowMs >= validToMs) {
@@ -265,111 +258,6 @@ class DeviceCertificateSigner implements Signer {
   }
 }
 
-async function readBoundedResponseBytes(response: Response, maxBytes: number): Promise<Buffer> {
-  const contentLengthHeader = response.headers.get('content-length');
-  if (contentLengthHeader !== null) {
-    const declaredLength = Number(contentLengthHeader);
-    if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
-      await response.body?.cancel().catch(() => {});
-      throw new Error(`TSA response exceeded maximum allowed size of ${maxBytes} bytes.`);
-    }
-  }
-
-  if (!response.body) {
-    const buffer = Buffer.from(await response.arrayBuffer());
-    if (buffer.length > maxBytes) {
-      throw new Error(`TSA response exceeded maximum allowed size of ${maxBytes} bytes.`);
-    }
-    return buffer;
-  }
-
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let totalBytes = 0;
-  try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      totalBytes += value.byteLength;
-      if (totalBytes > maxBytes) {
-        await reader.cancel().catch(() => {});
-        throw new Error(`TSA response exceeded maximum allowed size of ${maxBytes} bytes.`);
-      }
-      chunks.push(value);
-    }
-  } finally {
-    reader.releaseLock();
-  }
-  return Buffer.concat(chunks, totalBytes);
-}
-
-/**
- * Sigstore TSA witness backed by native `fetch` so AbortSignal cancellation and a bounded timeout
- * close in-flight sockets immediately (matching `src/lib/rpc.ts`). Set `NODE_USE_ENV_PROXY=1` on
- * Node 22.21+/24 when signing through `HTTPS_PROXY`.
- */
-export class AbortableTSAWitness implements Witness {
-  constructor(
-    private readonly url: string,
-    private readonly options: { signal?: AbortSignal; timeoutMs?: number } = {}
-  ) {}
-
-  async testify(content: SignatureBundle): Promise<VerificationMaterial> {
-    const { signal, timeoutMs = DEFAULT_TSA_TIMEOUT_MS } = this.options;
-    if (!Number.isInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > MAX_TSA_TIMEOUT_MS) {
-      throw new RangeError(
-        `Invalid TSA timeoutMs: ${timeoutMs}. Must be a positive integer up to ${MAX_TSA_TIMEOUT_MS}.`
-      );
-    }
-    throwIfAborted(signal, 'Task signing was aborted.');
-
-    const signature =
-      content.$case === 'dsseEnvelope'
-        ? content.dsseEnvelope.signatures[0]?.sig
-        : content.messageSignature.signature;
-    if (!signature) {
-      throw new Error('Cannot timestamp bundle without a signature.');
-    }
-    const artifactHash = createHash('sha256').update(new Uint8Array(signature)).digest('base64');
-
-    const timeoutSignal = AbortSignal.timeout(timeoutMs);
-    const requestSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
-
-    try {
-      const response = await fetch(this.url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ artifactHash, hashAlgorithm: 'sha256' }),
-        signal: requestSignal,
-      });
-      if (!response.ok) {
-        const body = await readBoundedResponseBytes(response, MAX_TSA_ERROR_BODY_BYTES)
-          .then(bytes => bytes.toString('utf8').trim().slice(0, 500))
-          .catch(() => '');
-        throw new Error(
-          `TSA request failed with HTTP ${response.status}${body ? `: ${body}` : ''}`
-        );
-      }
-      const signedTimestamp = await readBoundedResponseBytes(response, MAX_TSA_RESPONSE_BYTES);
-      if (signedTimestamp.length === 0) {
-        throw new Error('TSA returned an empty timestamp response.');
-      }
-      return { rfc3161Timestamps: [{ signedTimestamp }] };
-    } catch (error) {
-      if (signal?.aborted) {
-        throw createAbortError(
-          'Task signing was aborted.',
-          signal.reason !== undefined ? { cause: signal.reason } : undefined
-        );
-      }
-      if (timeoutSignal.aborted) {
-        throw new Error(`TSA request to ${this.url} timed out after ${timeoutMs}ms.`);
-      }
-      throw error;
-    }
-  }
-}
-
 /**
  * Signs a task folder using an existing certificate.
  * Returns the signature file path, or undefined if signing fails.
@@ -408,10 +296,16 @@ export async function signTaskWithCert(
   const { nodeDigest, sigstoreAlgorithm } = resolveSignatureHash(keyPem);
   const bundler = new MessageSignatureBundleBuilder({
     signer: new DeviceCertificateSigner(keyPem, pemUtils.fromDER(certificateChain[0]), nodeDigest),
-    witnesses: [new AbortableTSAWitness(`${TSA_BASE_URL}${TSA_TIMESTAMP_PATH}`, { signal })],
+    witnesses: [new TSAWitness({ tsaBaseURL: TSA_BASE_URL, timeout: TSA_TIMEOUT_MS })],
   });
 
-  const bundle = await bundler.create({ data: tarball });
+  let bundle;
+  try {
+    bundle = await bundler.create({ data: tarball });
+  } catch (error) {
+    throwIfAborted(signal, 'Task signing was aborted.');
+    throw error;
+  }
 
   if (bundle.content.$case === 'messageSignature') {
     bundle.content.messageSignature.messageDigest = {
@@ -428,7 +322,7 @@ export async function signTaskWithCert(
 
   const bundleJson = bundleToJSON(bundle);
   throwIfAborted(signal, 'Task signing was aborted.');
-  await fs.writeFile(signatureFileOut, JSON.stringify(bundleJson, null, 2));
+  await fs.writeFile(signatureFileOut, JSON.stringify(bundleJson, null, 2), { signal });
 
   console.log(`  Signature: ${signatureFileOut}`);
   return signatureFileOut;
