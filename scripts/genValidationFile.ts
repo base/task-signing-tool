@@ -12,10 +12,42 @@ import { validateHttpRpcUrl } from '@/lib/rpc';
 import { writeFileSync, mkdirSync } from 'fs';
 import path from 'path';
 import { parseArgs } from 'node:util';
-import { generateDeviceCertificate } from './genTaskOriginSig';
+import { z } from 'zod';
+import { generateDeviceCertificate, readLocalTaskCreatorIdentity } from './genTaskOriginSig';
 
 function parseStrictInt(value: string): number {
   return /^\d+$/.test(value) ? Number.parseInt(value, 10) : Number.NaN;
+}
+
+const creatorEmailSchema = z.email();
+
+function parseCreatorEmail(email: string): string {
+  const trimmed = email.trim();
+  const parsed = creatorEmailSchema.safeParse(trimmed);
+  if (!parsed.success) {
+    throw new Error('Invalid --creator-email value. Expected a valid email address.');
+  }
+  return parsed.data;
+}
+
+async function resolveTaskCreatorIdentity(
+  creatorEmail?: string,
+  signal?: AbortSignal
+): Promise<string> {
+  if (creatorEmail !== undefined) {
+    console.log('🔐 Using task creator identity from --creator-email');
+    return creatorEmail;
+  }
+
+  const existing = await readLocalTaskCreatorIdentity();
+  if (existing) {
+    console.log(`🔐 Reusing valid local device certificate (${existing.certPath})`);
+    console.log(`  Identity: ${existing.identity}`);
+    return existing.identity;
+  }
+
+  const { identity } = await generateDeviceCertificate(undefined, { signal });
+  return identity;
 }
 
 function printUsage(): void {
@@ -23,7 +55,7 @@ function printUsage(): void {
 Generate a validation JSON file from a forge run output.
 
 Usage:
-  tsx scripts/genValidationFile.ts --rpc-url <URL> --workdir <DIR> --forge-cmd "<CMD>" [--ledger-id <ID>] [--out <FILE>]
+  tsx scripts/genValidationFile.ts --rpc-url <URL> --workdir <DIR> --forge-cmd "<CMD>" [--ledger-id <ID>] [--creator-email <EMAIL>] [--out <FILE>]
 
 Required flags:
   --rpc-url, -r     HTTPS RPC URL used to resolve chainId for decoding
@@ -33,6 +65,7 @@ Required flags:
 Optional flags:
   --ledger-id, -l      Ledger account index to use in the validation JSON (defaults to 0)
   --out, -o            Output file path for the resulting JSON (defaults to stdout)
+  --creator-email      Task creator email for taskOriginConfig (skips local cert lookup/minting)
   --estimate-l2-gas    Enable L2 gas estimation (automatically adds -vvvv to forge command)
   --l2-rpc-url <url>   L2 RPC URL for gas estimation (required with --estimate-l2-gas)
   --l2-gas-buffer      Buffer percentage to add to estimated L2 gas (defaults to 20)
@@ -68,6 +101,7 @@ async function main() {
       'forge-cmd': { type: 'string', short: 'f' },
       'ledger-id': { type: 'string', short: 'l' },
       out: { type: 'string', short: 'o' },
+      'creator-email': { type: 'string' },
       'estimate-l2-gas': { type: 'boolean' },
       'l2-rpc-url': { type: 'string' },
       'l2-gas-buffer': { type: 'string' },
@@ -89,6 +123,7 @@ async function main() {
   const forgeCmdFlag = values['forge-cmd'] ?? '';
   const ledgerIdFlag = values['ledger-id'];
   const outFlag = values.out;
+  const creatorEmailFlag = values['creator-email'];
   const estimateL2Gas = values['estimate-l2-gas'] ?? false;
   const l2RpcUrl = values['l2-rpc-url'];
   const l2GasBufferFlag = values['l2-gas-buffer'];
@@ -138,6 +173,17 @@ async function main() {
     console.error('--ledger-id must be a non-negative integer');
     process.exitCode = 1;
     return;
+  }
+
+  let creatorEmail: string | undefined;
+  if (creatorEmailFlag !== undefined) {
+    try {
+      creatorEmail = parseCreatorEmail(creatorEmailFlag);
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error));
+      process.exitCode = 1;
+      return;
+    }
   }
 
   let forgeCmd = parseForgeCommand(forgeCmdFlag);
@@ -224,15 +270,15 @@ async function main() {
     }
   }
 
-  const certResult = await runWithShutdownSignals(signal =>
-    generateDeviceCertificate(undefined, { signal })
+  const identityResult = await runWithShutdownSignals(signal =>
+    resolveTaskCreatorIdentity(creatorEmail, signal)
   );
-  if (certResult.aborted) {
-    console.error(`Aborted by ${certResult.signal}`);
-    process.exitCode = certResult.exitCode;
+  if (identityResult.aborted) {
+    console.error(`Aborted by ${identityResult.signal}`);
+    process.exitCode = identityResult.exitCode;
     return;
   }
-  const { identity } = certResult.value;
+  const identity = identityResult.value;
   const resultWithTaskOrigin = {
     ...resultWithL2Gas,
     taskOriginConfig: {
