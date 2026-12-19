@@ -34,6 +34,7 @@ export type RunInteractiveCommandOptions = {
   cwd?: string;
   env?: NodeJS.ProcessEnv;
   killGraceMs?: number;
+  /** Grace window (ms) after an abnormal exit to let a concurrent parent AbortSignal fire (default: 100). */
   abortSettleMs?: number;
   signal?: AbortSignal;
 };
@@ -261,9 +262,17 @@ function spawnManagedChild<T>({
     }
 
     child.on('error', err => {
-      cleanup();
       if (settled) return;
+      if (terminationReason) {
+        rejectTerminated(terminationReason);
+        return;
+      }
+      if (signal?.aborted) {
+        rejectTerminated('abort');
+        return;
+      }
       settled = true;
+      cleanup();
       reject(new Error(`Failed to start "${command}": ${err.message}`, { cause: err }));
     });
 
@@ -375,6 +384,11 @@ export function runCommand({
  * Spawns an interactive command with inherited stdio (`shell: false`, `detached: false`),
  * AbortSignal cancellation (`SIGTERM` -> `SIGKILL` after `killGraceMs`), and best-effort
  * cleanup on process exit so a repeat shutdown signal does not orphan the child.
+ *
+ * Because a non-detached child shares the foreground process group, terminal Ctrl-C delivers
+ * SIGINT to parent and child concurrently. When `signal` is provided and the child exits
+ * abnormally (non-zero code or signal death), resolution waits up to `abortSettleMs`
+ * (default 100ms) so a concurrent parent abort resolves as an `AbortError` instead of a child error.
  */
 export function runInteractiveCommand({
   command,

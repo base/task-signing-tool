@@ -1,7 +1,6 @@
 import { describe, expect, it } from '@jest/globals';
 import { spawn } from 'child_process';
 import { promises as fs } from 'fs';
-import { X509Certificate } from 'crypto';
 import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -62,10 +61,7 @@ function buildMinimalStateDiffJson(): string {
 }
 
 async function writeStubOttrEnv(tmpRoot: string): Promise<void> {
-  const bundlePath = path.join(__dirname, 'fixtures/signatures/valid/creator-signature.json');
-  const bundle = JSON.parse(await fs.readFile(bundlePath, 'utf8'));
-  const rawBytes = bundle.verificationMaterial.x509CertificateChain.certificates[0].rawBytes;
-  const certPem = new X509Certificate(new Uint8Array(Buffer.from(rawBytes, 'base64'))).toString();
+  const { certPem } = createSelfSignedCertificate({ sanUri: 'user:///test.creator@coinbase.com' });
   const ottrDir = path.join(tmpRoot, '.ottr');
   await fs.mkdir(ottrDir, { recursive: true });
   await fs.mkdir(path.join(tmpRoot, 'bin'), { recursive: true });
@@ -854,6 +850,30 @@ describe('genValidationFile ottr-cli invocation', () => {
 
       expect(exit).toEqual({ code: 1, signal: null });
       expect(stderr).toContain('does not use the expected "user:///" scheme');
+      await expect(fs.access(outFile)).rejects.toThrow();
+    });
+  });
+
+  it('fails when ottr-cli leaves an expired certificate at ~/.ottr', async () => {
+    await withOttrFixture('gen-val-expired-cert-', async ({ tmpRoot, outFile, spawnCli }) => {
+      const ottrDir = path.join(tmpRoot, '.ottr');
+      await fs.mkdir(ottrDir, { recursive: true });
+      await fs.writeFile(
+        path.join(ottrDir, 'device-certificate.pem'),
+        createSelfSignedCertificate({
+          sanUri: 'user:///stale.creator@coinbase.com',
+          notBefore: new Date(Date.now() - 120_000),
+          notAfter: new Date(Date.now() - 60_000),
+        }).certPem
+      );
+      await fs.writeFile(path.join(tmpRoot, 'bin', 'ottr-cli'), '#!/bin/sh\nexit 0\n', {
+        mode: 0o755,
+      });
+
+      const { exit, stderr } = await spawnCli().done;
+
+      expect(exit).toEqual({ code: 1, signal: null });
+      expect(stderr).toMatch(/expired at/i);
       await expect(fs.access(outFile)).rejects.toThrow();
     });
   });

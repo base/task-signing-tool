@@ -13,6 +13,7 @@ import {
   AbortableTSAWitness,
   generateDeviceCertificate,
   assertTimestampAuthorityTrustedRoot,
+  assertCertificateValid,
   parseIdentityForRole,
   parseCertificateChainPEM,
   resolveSignatureHash,
@@ -82,6 +83,33 @@ describe('parseIdentityForRole', () => {
   it('rejects certificates without a user:/// or ldap:/// SAN URI', () => {
     const certificate = new X509Certificate(createSelfSignedCertificate().certPem);
     expect(() => parseIdentityForRole(certificate, 'taskCreator')).toThrow();
+  });
+});
+
+describe('assertCertificateValid', () => {
+  it('accepts a certificate whose validity window includes now', () => {
+    const cert = new X509Certificate(createSelfSignedCertificate().certPem);
+    expect(() => assertCertificateValid(cert)).not.toThrow();
+  });
+
+  it('rejects an expired certificate', () => {
+    const cert = new X509Certificate(
+      createSelfSignedCertificate({
+        notBefore: new Date(Date.now() - 120_000),
+        notAfter: new Date(Date.now() - 60_000),
+      }).certPem
+    );
+    expect(() => assertCertificateValid(cert)).toThrow(/expired at/i);
+  });
+
+  it('rejects a not-yet-valid certificate', () => {
+    const cert = new X509Certificate(
+      createSelfSignedCertificate({
+        notBefore: new Date(Date.now() + 60_000),
+        notAfter: new Date(Date.now() + 120_000),
+      }).certPem
+    );
+    expect(() => assertCertificateValid(cert)).toThrow(/not valid until/i);
   });
 });
 
@@ -511,6 +539,65 @@ describe('AbortableTSAWitness', () => {
       await server.close();
     }
   });
+
+  it('rejects an empty HTTP 200 TSA response', async () => {
+    const server = await startTestServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/timestamp-reply' });
+      res.end();
+    });
+    try {
+      const witness = new AbortableTSAWitness(`${server.url}/api/v1/timestamp`);
+      await expect(witness.testify(sampleContent)).rejects.toThrow(
+        'TSA returned an empty timestamp response.'
+      );
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('rejects oversized TSA responses exceeding the 1 MiB cap', async () => {
+    const server = await startTestServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/timestamp-reply' });
+      res.end(Buffer.alloc(1 * 1024 * 1024 + 1, 0x30));
+    });
+    try {
+      const witness = new AbortableTSAWitness(`${server.url}/api/v1/timestamp`);
+      await expect(witness.testify(sampleContent)).rejects.toThrow(/exceeded maximum allowed size/);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('rejects oversized chunked TSA responses without Content-Length', async () => {
+    const server = await startTestServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/timestamp-reply' });
+      res.write(Buffer.alloc(600 * 1024, 0x30));
+      res.end(Buffer.alloc(600 * 1024, 0x30));
+    });
+    try {
+      const witness = new AbortableTSAWitness(`${server.url}/api/v1/timestamp`);
+      await expect(witness.testify(sampleContent)).rejects.toThrow(/exceeded maximum allowed size/);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('rejects invalid timeoutMs values before making a request', async () => {
+    const witness = new AbortableTSAWitness('http://127.0.0.1:1/api/v1/timestamp', {
+      timeoutMs: 0,
+    });
+    await expect(witness.testify(sampleContent)).rejects.toThrow(RangeError);
+  });
+
+  it('rejects dsseEnvelope bundles that have no signature', async () => {
+    const witness = new AbortableTSAWitness('http://127.0.0.1:1/api/v1/timestamp');
+    await expect(
+      witness.testify({
+        $case: 'dsseEnvelope',
+        dsseEnvelope: { payload: Buffer.alloc(0), payloadType: 'text/plain', signatures: [] },
+      })
+    ).rejects.toThrow('Cannot timestamp bundle without a signature.');
+  });
 });
 
 describe('assertTimestampAuthorityTrustedRoot', () => {
@@ -616,6 +703,23 @@ describe('generateDeviceCertificate', () => {
     await expect(generateDeviceCertificate(undefined)).rejects.toThrow(
       'Device certificate generation terminated by signal SIGTERM'
     );
+  });
+
+  it('throws when ottr-cli leaves an expired certificate at ~/.ottr', async () => {
+    const ottrDir = path.join(tmpRoot, '.ottr');
+    await fsp.mkdir(ottrDir, { recursive: true });
+    await fsp.writeFile(
+      path.join(ottrDir, 'device-certificate.pem'),
+      createSelfSignedCertificate({
+        sanUri: 'user:///stale@coinbase.com',
+        notBefore: new Date(Date.now() - 120_000),
+        notAfter: new Date(Date.now() - 60_000),
+      }).certPem
+    );
+    await fsp.writeFile(path.join(tmpRoot, 'bin', 'ottr-cli'), '#!/bin/sh\nexit 0\n', {
+      mode: 0o755,
+    });
+    await expect(generateDeviceCertificate(undefined)).rejects.toThrow(/expired at/i);
   });
 });
 

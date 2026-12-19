@@ -32,6 +32,9 @@ import type { TaskOriginRole } from '@/lib/types';
 const TSA_BASE_URL = 'https://timestamp.sigstore.dev';
 const TSA_TIMESTAMP_PATH = '/api/v1/timestamp';
 const DEFAULT_TSA_TIMEOUT_MS = 30_000;
+const MAX_TSA_TIMEOUT_MS = 2_147_483_647;
+const MAX_TSA_RESPONSE_BYTES = 1 * 1024 * 1024;
+const MAX_TSA_ERROR_BODY_BYTES = 16 * 1024;
 
 const DEVICE_CERT = 'device-certificate.pem';
 const DEVICE_CERT_KEY = 'device-certificate-key.pem';
@@ -129,6 +132,20 @@ export function parseIdentityForRole(cert: X509Certificate, role: TaskOriginRole
   return identity;
 }
 
+export function assertCertificateValid(cert: X509Certificate, nowMs: number = Date.now()): void {
+  const validFromMs = Date.parse(cert.validFrom);
+  const validToMs = Date.parse(cert.validTo);
+  if (!Number.isFinite(validFromMs) || !Number.isFinite(validToMs)) {
+    throw new Error('Device certificate has an invalid validity window.');
+  }
+  if (nowMs < validFromMs) {
+    throw new Error(`Device certificate is not valid until ${cert.validFrom}.`);
+  }
+  if (nowMs >= validToMs) {
+    throw new Error(`Device certificate expired at ${cert.validTo}.`);
+  }
+}
+
 function buildDeviceCertificateArgs(
   facilitator: FacilitatorType | undefined,
   certPath: string,
@@ -185,6 +202,7 @@ export async function generateDeviceCertificate(
   const certificate = new X509Certificate(
     await fs.readFile(certPath, { encoding: 'utf8', signal: options?.signal })
   );
+  assertCertificateValid(certificate);
   const identity = parseIdentityForRole(certificate, role);
   console.log(`  Identity: ${identity}`);
 
@@ -247,6 +265,49 @@ class DeviceCertificateSigner implements Signer {
   }
 }
 
+async function readBoundedResponseBytes(response: Response, maxBytes: number): Promise<Buffer> {
+  const contentLengthHeader = response.headers.get('content-length');
+  if (contentLengthHeader !== null) {
+    const declaredLength = Number(contentLengthHeader);
+    if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+      await response.body?.cancel().catch(() => {});
+      throw new Error(`TSA response exceeded maximum allowed size of ${maxBytes} bytes.`);
+    }
+  }
+
+  if (!response.body) {
+    const buffer = Buffer.from(await response.arrayBuffer());
+    if (buffer.length > maxBytes) {
+      throw new Error(`TSA response exceeded maximum allowed size of ${maxBytes} bytes.`);
+    }
+    return buffer;
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      totalBytes += value.byteLength;
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`TSA response exceeded maximum allowed size of ${maxBytes} bytes.`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks, totalBytes);
+}
+
+/**
+ * Sigstore TSA witness backed by native `fetch` so AbortSignal cancellation and a bounded timeout
+ * close in-flight sockets immediately (matching `src/lib/rpc.ts`). Set `NODE_USE_ENV_PROXY=1` on
+ * Node 22.21+/24 when signing through `HTTPS_PROXY`.
+ */
 export class AbortableTSAWitness implements Witness {
   constructor(
     private readonly url: string,
@@ -255,6 +316,11 @@ export class AbortableTSAWitness implements Witness {
 
   async testify(content: SignatureBundle): Promise<VerificationMaterial> {
     const { signal, timeoutMs = DEFAULT_TSA_TIMEOUT_MS } = this.options;
+    if (!Number.isInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > MAX_TSA_TIMEOUT_MS) {
+      throw new RangeError(
+        `Invalid TSA timeoutMs: ${timeoutMs}. Must be a positive integer up to ${MAX_TSA_TIMEOUT_MS}.`
+      );
+    }
     throwIfAborted(signal, 'Task signing was aborted.');
 
     const signature =
@@ -277,12 +343,17 @@ export class AbortableTSAWitness implements Witness {
         signal: requestSignal,
       });
       if (!response.ok) {
-        const body = (await response.text().catch(() => '')).trim().slice(0, 500);
+        const body = await readBoundedResponseBytes(response, MAX_TSA_ERROR_BODY_BYTES)
+          .then(bytes => bytes.toString('utf8').trim().slice(0, 500))
+          .catch(() => '');
         throw new Error(
           `TSA request failed with HTTP ${response.status}${body ? `: ${body}` : ''}`
         );
       }
-      const signedTimestamp = Buffer.from(await response.arrayBuffer());
+      const signedTimestamp = await readBoundedResponseBytes(response, MAX_TSA_RESPONSE_BYTES);
+      if (signedTimestamp.length === 0) {
+        throw new Error('TSA returned an empty timestamp response.');
+      }
       return { rfc3161Timestamps: [{ signedTimestamp }] };
     } catch (error) {
       if (signal?.aborted) {
