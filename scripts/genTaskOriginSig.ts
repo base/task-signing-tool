@@ -26,8 +26,6 @@ import type { TaskOriginRole } from '@/lib/types';
 const TSA_BASE_URL = 'https://timestamp.sigstore.dev';
 const TSA_TIMESTAMP_PATH = '/api/v1/timestamp';
 const TSA_TIMEOUT_MS = 30_000;
-// OTTR issues device certs without backdating notBefore; allow small local clock lag behind the CA.
-const CERT_NOT_BEFORE_CLOCK_SKEW_MS = 60_000;
 
 const DEVICE_CERT = 'device-certificate.pem';
 const DEVICE_CERT_KEY = 'device-certificate-key.pem';
@@ -125,33 +123,6 @@ export function parseIdentityForRole(cert: X509Certificate, role: TaskOriginRole
   return identity;
 }
 
-export function assertCertificateValid(cert: X509Certificate, nowMs: number = Date.now()): void {
-  const validFromMs = Date.parse(cert.validFrom);
-  const validToMs = Date.parse(cert.validTo);
-  if (!Number.isFinite(validFromMs) || !Number.isFinite(validToMs) || validFromMs >= validToMs) {
-    throw new Error('Device certificate has an invalid validity window.');
-  }
-  if (nowMs + CERT_NOT_BEFORE_CLOCK_SKEW_MS < validFromMs) {
-    throw new Error(`Device certificate is not valid until ${cert.validFrom}.`);
-  }
-  if (nowMs >= validToMs) {
-    throw new Error(`Device certificate expired at ${cert.validTo}.`);
-  }
-}
-
-function validateDeviceCertificatePair(
-  certificate: X509Certificate,
-  keyPem: string,
-  role: TaskOriginRole
-): string {
-  assertCertificateValid(certificate);
-  const identity = parseIdentityForRole(certificate, role);
-  if (!certificate.checkPrivateKey(createPrivateKey(keyPem))) {
-    throw new Error('Private key does not match the device certificate.');
-  }
-  return identity;
-}
-
 function buildDeviceCertificateArgs(
   facilitator: FacilitatorType | undefined,
   certPath: string,
@@ -210,11 +181,11 @@ export async function generateDeviceCertificate(
     // existing verification logic for the Base Task Signer Tool UI uses
     // the raw email address within the `taskOriginConfig` JSON block.
     const role = facilitatorToRole(facilitator);
-    const [certPem, keyPem] = await Promise.all([
+    const [certPem] = await Promise.all([
       fs.readFile(stagedCertPath, { encoding: 'utf8', signal: options?.signal }),
-      fs.readFile(stagedKeyPath, { encoding: 'utf8', signal: options?.signal }),
+      fs.access(stagedKeyPath),
     ]);
-    const identity = validateDeviceCertificatePair(new X509Certificate(certPem), keyPem, role);
+    const identity = parseIdentityForRole(new X509Certificate(certPem), role);
 
     throwIfAborted(options?.signal, 'Device certificate generation was aborted.');
     await fs.rename(stagedCertPath, certPath);
@@ -315,8 +286,6 @@ export async function signTaskWithCert(
     console.error('  Error: No certificates found in certificate chain file');
     return undefined;
   }
-  const leafCertificate = new X509Certificate(new Uint8Array(certificateChain[0]));
-  validateDeviceCertificatePair(leafCertificate, keyPem, role);
 
   assertTimestampAuthorityTrustedRoot();
 

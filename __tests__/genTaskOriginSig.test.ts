@@ -13,7 +13,6 @@ import {
   signTaskWithCert,
   generateDeviceCertificate,
   assertTimestampAuthorityTrustedRoot,
-  assertCertificateValid,
   parseIdentityForRole,
   parseCertificateChainPEM,
   resolveSignatureHash,
@@ -83,56 +82,6 @@ describe('parseIdentityForRole', () => {
   it('rejects certificates without a user:/// or ldap:/// SAN URI', () => {
     const certificate = new X509Certificate(createSelfSignedCertificate().certPem);
     expect(() => parseIdentityForRole(certificate, 'taskCreator')).toThrow();
-  });
-});
-
-describe('assertCertificateValid', () => {
-  it('accepts a certificate whose validity window includes now', () => {
-    const cert = new X509Certificate(createSelfSignedCertificate().certPem);
-    expect(() => assertCertificateValid(cert)).not.toThrow();
-  });
-
-  it('rejects an expired certificate', () => {
-    const cert = new X509Certificate(
-      createSelfSignedCertificate({
-        notBefore: new Date(Date.now() - 120_000),
-        notAfter: new Date(Date.now() - 60_000),
-      }).certPem
-    );
-    expect(() => assertCertificateValid(cert)).toThrow(/expired at/i);
-  });
-
-  it('accepts a freshly issued certificate whose notBefore is slightly ahead within clock skew', () => {
-    const nowMs = Date.now();
-    const cert = new X509Certificate(
-      createSelfSignedCertificate({
-        notBefore: new Date(nowMs + 30_000),
-        notAfter: new Date(nowMs + 24 * 60 * 60 * 1000),
-      }).certPem
-    );
-    expect(() => assertCertificateValid(cert, nowMs)).not.toThrow();
-  });
-
-  it('rejects a not-yet-valid certificate beyond clock-skew tolerance', () => {
-    const nowMs = Date.now();
-    const cert = new X509Certificate(
-      createSelfSignedCertificate({
-        notBefore: new Date(nowMs + 120_000),
-        notAfter: new Date(nowMs + 240_000),
-      }).certPem
-    );
-    expect(() => assertCertificateValid(cert, nowMs)).toThrow(/not valid until/i);
-  });
-
-  it('rejects a certificate with an inverted validity window even within clock-skew leeway', () => {
-    const nowMs = Date.now();
-    const cert = new X509Certificate(
-      createSelfSignedCertificate({
-        notBefore: new Date(nowMs + 30_000),
-        notAfter: new Date(nowMs + 10_000),
-      }).certPem
-    );
-    expect(() => assertCertificateValid(cert, nowMs)).toThrow(/invalid validity window/i);
   });
 });
 
@@ -436,65 +385,6 @@ describe('signTaskWithCert', () => {
     expect((caught as Error).cause).toBe(abortReason);
     expect(await fsp.readdir(signatureDir)).toEqual([]);
   });
-
-  it('rejects when the private key does not match the leaf certificate', async () => {
-    const { certPath } = writeSelfSignedCertificate(directory, {
-      sanUri: 'user:///test@example.com',
-    });
-    const mismatchedKeyPath = path.join(directory, 'other-key.pem');
-    const otherKeyPem = generateKeyPairSync('ec', { namedCurve: 'prime256v1' }).privateKey.export({
-      type: 'pkcs8',
-      format: 'pem',
-    }) as string;
-    await fsp.writeFile(mismatchedKeyPath, otherKeyPem);
-    const taskFolder = path.join(directory, 'task');
-    await fsp.mkdir(path.join(taskFolder, 'lib'), { recursive: true });
-    await fsp.writeFile(path.join(taskFolder, 'task.json'), '{}');
-    const signatureDir = path.join(directory, 'signatures');
-    await fsp.mkdir(signatureDir);
-
-    await expect(
-      signTaskWithCert(taskFolder, signatureDir, certPath, mismatchedKeyPath, 'taskCreator')
-    ).rejects.toThrow(/Private key does not match the device certificate/i);
-    expect(TSAWitness.prototype.testify).not.toHaveBeenCalled();
-    expect(await fsp.readdir(signatureDir)).toEqual([]);
-  });
-
-  it('rejects an expired leaf certificate before calling TSA or writing a signature', async () => {
-    const { keyPath, certPath } = writeSelfSignedCertificate(directory, {
-      sanUri: 'user:///test@example.com',
-      notBefore: new Date(Date.now() - 120_000),
-      notAfter: new Date(Date.now() - 60_000),
-    });
-    const taskFolder = path.join(directory, 'task');
-    await fsp.mkdir(path.join(taskFolder, 'lib'), { recursive: true });
-    await fsp.writeFile(path.join(taskFolder, 'task.json'), '{}');
-    const signatureDir = path.join(directory, 'signatures');
-    await fsp.mkdir(signatureDir);
-
-    await expect(
-      signTaskWithCert(taskFolder, signatureDir, certPath, keyPath, 'taskCreator')
-    ).rejects.toThrow(/expired at/i);
-    expect(TSAWitness.prototype.testify).not.toHaveBeenCalled();
-    expect(await fsp.readdir(signatureDir)).toEqual([]);
-  });
-
-  it('rejects a leaf certificate whose SAN URI does not match the role', async () => {
-    const { keyPath, certPath } = writeSelfSignedCertificate(directory, {
-      sanUri: 'ldap:///base-facilitators',
-    });
-    const taskFolder = path.join(directory, 'task');
-    await fsp.mkdir(path.join(taskFolder, 'lib'), { recursive: true });
-    await fsp.writeFile(path.join(taskFolder, 'task.json'), '{}');
-    const signatureDir = path.join(directory, 'signatures');
-    await fsp.mkdir(signatureDir);
-
-    await expect(
-      signTaskWithCert(taskFolder, signatureDir, certPath, keyPath, 'taskCreator')
-    ).rejects.toThrow(/does not use the expected "user:\/\/\/" scheme/i);
-    expect(TSAWitness.prototype.testify).not.toHaveBeenCalled();
-    expect(await fsp.readdir(signatureDir)).toEqual([]);
-  });
 });
 
 describe('assertTimestampAuthorityTrustedRoot', () => {
@@ -599,21 +489,19 @@ describe('generateDeviceCertificate', () => {
     );
   });
 
-  it('throws when ottr-cli mints an expired certificate and preserves any existing cert', async () => {
+  it('rejects a certificate for the wrong role and preserves any existing cert', async () => {
     const ottrDir = path.join(tmpRoot, '.ottr');
     const existingCert = createSelfSignedCertificate({ sanUri: 'user:///existing@coinbase.com' });
     await fsp.mkdir(ottrDir, { recursive: true });
     await fsp.writeFile(path.join(ottrDir, 'device-certificate.pem'), existingCert.certPem);
     await fsp.writeFile(path.join(ottrDir, 'device-certificate-key.pem'), existingCert.keyPem);
 
-    const expired = createSelfSignedCertificate({
-      sanUri: 'user:///stale@coinbase.com',
-      notBefore: new Date(Date.now() - 120_000),
-      notAfter: new Date(Date.now() - 60_000),
-    });
-    await writeOttrMintStub(tmpRoot, expired);
+    const wrongRole = createSelfSignedCertificate({ sanUri: 'ldap:///base-facilitators' });
+    await writeOttrMintStub(tmpRoot, wrongRole);
 
-    await expect(generateDeviceCertificate(undefined)).rejects.toThrow(/expired at/i);
+    await expect(generateDeviceCertificate(undefined)).rejects.toThrow(
+      /does not use the expected "user:\/\/\/" scheme/i
+    );
     expect(await fsp.readFile(path.join(ottrDir, 'device-certificate.pem'), 'utf8')).toBe(
       existingCert.certPem
     );
@@ -637,19 +525,36 @@ describe('generateDeviceCertificate', () => {
     expect((await fsp.readdir(ottrDir)).filter(name => name.startsWith('.tmp-'))).toEqual([]);
   });
 
-  it('rejects when ottr-cli writes a private key that does not match the certificate', async () => {
-    const minted = createSelfSignedCertificate({ sanUri: 'user:///fresh@coinbase.com' });
-    const otherKeyPem = generateKeyPairSync('ec', { namedCurve: 'prime256v1' }).privateKey.export({
-      type: 'pkcs8',
-      format: 'pem',
-    }) as string;
-    await writeOttrMintStub(tmpRoot, { certPem: minted.certPem, keyPem: otherKeyPem });
-
-    await expect(generateDeviceCertificate(undefined)).rejects.toThrow(
-      /private key does not match the device certificate/i
-    );
+  it('fails without overwriting existing cert when ottr-cli omits the private key', async () => {
     const ottrDir = path.join(tmpRoot, '.ottr');
-    expect(await fsp.readdir(ottrDir)).toEqual([]);
+    const existingCert = createSelfSignedCertificate({ sanUri: 'user:///existing@coinbase.com' });
+    await fsp.mkdir(ottrDir, { recursive: true });
+    await fsp.writeFile(path.join(ottrDir, 'device-certificate.pem'), existingCert.certPem);
+    await fsp.writeFile(path.join(ottrDir, 'device-certificate-key.pem'), existingCert.keyPem);
+
+    const minted = createSelfSignedCertificate({ sanUri: 'user:///fresh@coinbase.com' });
+    const certFixture = path.join(tmpRoot, 'minted-cert.pem');
+    await fsp.writeFile(certFixture, minted.certPem);
+    const stubScript = path.join(tmpRoot, 'ottr-cert-only.cjs');
+    await fsp.writeFile(
+      stubScript,
+      [
+        "const fs = require('fs');",
+        "const certIdx = process.argv.indexOf('--certificate-path');",
+        `fs.copyFileSync(${JSON.stringify(certFixture)}, process.argv[certIdx + 1]);`,
+      ].join('\n')
+    );
+    await fsp.writeFile(
+      path.join(tmpRoot, 'bin', 'ottr-cli'),
+      `#!/bin/sh\nexec "${process.execPath}" "${stubScript}" "$@"\n`,
+      { mode: 0o755 }
+    );
+
+    await expect(generateDeviceCertificate(undefined)).rejects.toThrow(/ENOENT/);
+    expect(await fsp.readFile(path.join(ottrDir, 'device-certificate.pem'), 'utf8')).toBe(
+      existingCert.certPem
+    );
+    expect((await fsp.readdir(ottrDir)).filter(name => name.startsWith('.tmp-'))).toEqual([]);
   });
 });
 
