@@ -148,6 +148,42 @@ function buildDeviceCertificateArgs(
   return args;
 }
 
+/**
+ * Reads the task creator email (`user:///` SAN URI) from an existing, unexpired
+ * local device certificate. Intended only for populating `taskCreator.commonName`
+ * metadata; does not validate the private key, certificate chain, or issuing CA.
+ */
+export async function readLocalTaskCreatorIdentity(
+  certPath: string = getDefaultDeviceCertPaths().certPath,
+  now: Date = new Date()
+): Promise<{ certPath: string; identity: string } | undefined> {
+  let pem: string;
+  try {
+    pem = await fs.readFile(certPath, 'utf8');
+  } catch {
+    return undefined;
+  }
+
+  try {
+    const certificate = new X509Certificate(pem);
+    const validFromMs = Date.parse(certificate.validFrom);
+    const validToMs = Date.parse(certificate.validTo);
+    const nowMs = now.getTime();
+    if (
+      Number.isNaN(validFromMs) ||
+      Number.isNaN(validToMs) ||
+      nowMs < validFromMs ||
+      nowMs >= validToMs
+    ) {
+      return undefined;
+    }
+
+    return { certPath, identity: parseIdentityForRole(certificate, 'taskCreator') };
+  } catch {
+    return undefined;
+  }
+}
+
 export async function generateDeviceCertificate(
   facilitator: FacilitatorType | undefined,
   options?: { signal?: AbortSignal }

@@ -12,6 +12,7 @@ import {
   verifyAllSignatures,
   signTaskWithCert,
   assertTimestampAuthorityTrustedRoot,
+  readLocalTaskCreatorIdentity,
   parseIdentityForRole,
   parseCertificateChainPEM,
   resolveSignatureHash,
@@ -309,6 +310,82 @@ describe('signTaskWithCert', () => {
 describe('assertTimestampAuthorityTrustedRoot', () => {
   it('does not throw when the configured TSA matches the bundled trusted root', () => {
     expect(() => assertTimestampAuthorityTrustedRoot()).not.toThrow();
+  });
+});
+
+describe('readLocalTaskCreatorIdentity', () => {
+  let directory: string;
+
+  beforeEach(async () => {
+    directory = await fsp.mkdtemp(path.join(os.tmpdir(), 'gen-task-origin-cert-'));
+  });
+
+  afterEach(async () => {
+    await fsp.rm(directory, { recursive: true, force: true });
+  });
+
+  it('returns identity for an unexpired user:/// certificate', async () => {
+    const { certPath } = writeSelfSignedCertificate(directory, {
+      sanUri: 'user:///alice@coinbase.com',
+    });
+    await expect(readLocalTaskCreatorIdentity(certPath)).resolves.toEqual({
+      certPath,
+      identity: 'alice@coinbase.com',
+    });
+  });
+
+  it('reads the leaf identity from a multi-certificate PEM chain', async () => {
+    const leaf = createSelfSignedCertificate({ sanUri: 'user:///alice@coinbase.com' });
+    const intermediate = createSelfSignedCertificate({ sanUri: 'ldap:///base-facilitators' });
+    const chainPath = path.join(directory, 'chain.pem');
+    await fsp.writeFile(chainPath, `${leaf.certPem}\n${intermediate.certPem}`);
+
+    await expect(readLocalTaskCreatorIdentity(chainPath)).resolves.toEqual({
+      certPath: chainPath,
+      identity: 'alice@coinbase.com',
+    });
+  });
+
+  it('returns undefined when the certificate is missing or malformed', async () => {
+    await expect(
+      readLocalTaskCreatorIdentity(path.join(directory, 'missing.pem'))
+    ).resolves.toBeUndefined();
+
+    const badPath = path.join(directory, 'bad.pem');
+    await fsp.writeFile(badPath, 'not a pem certificate');
+    await expect(readLocalTaskCreatorIdentity(badPath)).resolves.toBeUndefined();
+  });
+
+  it('returns undefined when the certificate is expired or not yet valid', async () => {
+    const now = new Date('2026-06-15T12:00:00Z');
+    const expiredPath = path.join(directory, 'expired.pem');
+    await fsp.writeFile(
+      expiredPath,
+      createSelfSignedCertificate({
+        sanUri: 'user:///alice@coinbase.com',
+        notBefore: new Date('2026-06-13T12:00:00Z'),
+        notAfter: new Date('2026-06-14T12:00:00Z'),
+      }).certPem
+    );
+    await expect(readLocalTaskCreatorIdentity(expiredPath, now)).resolves.toBeUndefined();
+
+    const futurePath = path.join(directory, 'future.pem');
+    await fsp.writeFile(
+      futurePath,
+      createSelfSignedCertificate({
+        sanUri: 'user:///alice@coinbase.com',
+        notBefore: new Date('2026-06-16T12:00:00Z'),
+        notAfter: new Date('2026-06-17T12:00:00Z'),
+      }).certPem
+    );
+    await expect(readLocalTaskCreatorIdentity(futurePath, now)).resolves.toBeUndefined();
+  });
+
+  it('rejects ldap:/// facilitator certificates', async () => {
+    const { certPath } = writeSelfSignedCertificate(directory, {
+      sanUri: 'ldap:///base-facilitators',
+    });
+    await expect(readLocalTaskCreatorIdentity(certPath)).resolves.toBeUndefined();
   });
 });
 
