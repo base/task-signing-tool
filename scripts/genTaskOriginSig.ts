@@ -259,8 +259,11 @@ export class AbortableTSAWitness implements Witness {
 
     const signature =
       content.$case === 'dsseEnvelope'
-        ? content.dsseEnvelope.signatures[0].sig
+        ? content.dsseEnvelope.signatures[0]?.sig
         : content.messageSignature.signature;
+    if (!signature) {
+      throw new Error('Cannot timestamp bundle without a signature.');
+    }
     const artifactHash = createHash('sha256').update(new Uint8Array(signature)).digest('base64');
 
     const timeoutSignal = AbortSignal.timeout(timeoutMs);
