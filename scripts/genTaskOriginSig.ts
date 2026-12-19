@@ -128,7 +128,7 @@ export function parseIdentityForRole(cert: X509Certificate, role: TaskOriginRole
 export function assertCertificateValid(cert: X509Certificate, nowMs: number = Date.now()): void {
   const validFromMs = Date.parse(cert.validFrom);
   const validToMs = Date.parse(cert.validTo);
-  if (!Number.isFinite(validFromMs) || !Number.isFinite(validToMs)) {
+  if (!Number.isFinite(validFromMs) || !Number.isFinite(validToMs) || validFromMs >= validToMs) {
     throw new Error('Device certificate has an invalid validity window.');
   }
   if (nowMs + CERT_NOT_BEFORE_CLOCK_SKEW_MS < validFromMs) {
@@ -173,33 +173,50 @@ export async function generateDeviceCertificate(
   console.log('🔐 Generating device certificate...');
 
   const { certPath, keyPath } = getDefaultDeviceCertPaths();
-  await fs.mkdir(path.dirname(certPath), { recursive: true, mode: 0o700 });
-  const args = buildDeviceCertificateArgs(facilitator, certPath, keyPath);
+  const certDir = path.dirname(certPath);
+  await fs.mkdir(certDir, { recursive: true, mode: 0o700 });
+  const stagingDir = await fs.mkdtemp(path.join(certDir, '.tmp-'));
+  const stagedCertPath = path.join(stagingDir, DEVICE_CERT);
+  const stagedKeyPath = path.join(stagingDir, DEVICE_CERT_KEY);
 
-  const { code, signal } = await runInteractiveCommand({
-    command: 'ottr-cli',
-    args,
-    signal: options?.signal,
-  });
-  if (signal !== null) {
-    throw new Error(`Device certificate generation terminated by signal ${signal}`);
+  try {
+    const args = buildDeviceCertificateArgs(facilitator, stagedCertPath, stagedKeyPath);
+    const { code, signal } = await runInteractiveCommand({
+      command: 'ottr-cli',
+      args,
+      signal: options?.signal,
+    });
+    if (signal !== null) {
+      throw new Error(`Device certificate generation terminated by signal ${signal}`);
+    }
+    if (code !== 0) {
+      throw new Error(`Device certificate generation failed with exit code ${code}`);
+    }
+
+    // Identity returned from function must exclude user:/// scheme as the
+    // existing verification logic for the Base Task Signer Tool UI uses
+    // the raw email address within the `taskOriginConfig` JSON block.
+    const role = facilitatorToRole(facilitator);
+    const [certPem, keyPem] = await Promise.all([
+      fs.readFile(stagedCertPath, { encoding: 'utf8', signal: options?.signal }),
+      fs.readFile(stagedKeyPath, { encoding: 'utf8', signal: options?.signal }),
+    ]);
+    const certificate = new X509Certificate(certPem);
+    assertCertificateValid(certificate);
+    const identity = parseIdentityForRole(certificate, role);
+    if (!certificate.checkPrivateKey(createPrivateKey(keyPem))) {
+      throw new Error('Generated private key does not match the device certificate.');
+    }
+
+    throwIfAborted(options?.signal, 'Device certificate generation was aborted.');
+    await fs.rename(stagedCertPath, certPath);
+    await fs.rename(stagedKeyPath, keyPath);
+    console.log(`  Identity: ${identity}`);
+
+    return { certPath, keyPath, identity };
+  } finally {
+    await fs.rm(stagingDir, { recursive: true, force: true });
   }
-  if (code !== 0) {
-    throw new Error(`Device certificate generation failed with exit code ${code}`);
-  }
-
-  // Identity returned from function must exclude user:/// scheme as the
-  // existing verification logic for the Base Task Signer Tool UI uses
-  // the raw email address within the `taskOriginConfig` JSON block.
-  const role = facilitatorToRole(facilitator);
-  const certificate = new X509Certificate(
-    await fs.readFile(certPath, { encoding: 'utf8', signal: options?.signal })
-  );
-  assertCertificateValid(certificate);
-  const identity = parseIdentityForRole(certificate, role);
-  console.log(`  Identity: ${identity}`);
-
-  return { certPath, keyPath, identity };
 }
 
 const BEGIN_CERTIFICATE_PEM = '-----BEGIN CERTIFICATE-----';
@@ -290,6 +307,10 @@ export async function signTaskWithCert(
     console.error('  Error: No certificates found in certificate chain file');
     return undefined;
   }
+  const leafCertificate = new X509Certificate(new Uint8Array(certificateChain[0]));
+  if (!leafCertificate.checkPrivateKey(createPrivateKey(keyPem))) {
+    throw new Error('Private key does not match the leaf certificate.');
+  }
 
   assertTimestampAuthorityTrustedRoot();
 
@@ -306,6 +327,7 @@ export async function signTaskWithCert(
     throwIfAborted(signal, 'Task signing was aborted.');
     throw error;
   }
+  throwIfAborted(signal, 'Task signing was aborted.');
 
   if (bundle.content.$case === 'messageSignature') {
     bundle.content.messageSignature.messageDigest = {
@@ -321,7 +343,6 @@ export async function signTaskWithCert(
   }
 
   const bundleJson = bundleToJSON(bundle);
-  throwIfAborted(signal, 'Task signing was aborted.');
   await fs.writeFile(signatureFileOut, JSON.stringify(bundleJson, null, 2), { signal });
 
   console.log(`  Signature: ${signatureFileOut}`);

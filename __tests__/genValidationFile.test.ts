@@ -60,13 +60,46 @@ function buildMinimalStateDiffJson(): string {
   });
 }
 
-async function writeStubOttrEnv(tmpRoot: string): Promise<void> {
-  const { certPem } = createSelfSignedCertificate({ sanUri: 'user:///test.creator@coinbase.com' });
-  const ottrDir = path.join(tmpRoot, '.ottr');
-  await fs.mkdir(ottrDir, { recursive: true });
+async function writeStubOttrEnv(
+  tmpRoot: string,
+  options: {
+    sanUri?: string;
+    notBefore?: Date;
+    notAfter?: Date;
+    argsCaptureFile?: string;
+  } = {}
+): Promise<void> {
+  const { certPem, keyPem } = createSelfSignedCertificate({
+    sanUri: options.sanUri ?? 'user:///test.creator@coinbase.com',
+    notBefore: options.notBefore,
+    notAfter: options.notAfter,
+  });
   await fs.mkdir(path.join(tmpRoot, 'bin'), { recursive: true });
-  await fs.writeFile(path.join(ottrDir, 'device-certificate.pem'), certPem);
-  await fs.writeFile(path.join(tmpRoot, 'bin', 'ottr-cli'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+  const certFixture = path.join(tmpRoot, 'minted-cert.pem');
+  const keyFixture = path.join(tmpRoot, 'minted-key.pem');
+  await fs.writeFile(certFixture, certPem);
+  await fs.writeFile(keyFixture, keyPem);
+  const ottrStubScript = path.join(tmpRoot, 'ottr-stub.cjs');
+  await fs.writeFile(
+    ottrStubScript,
+    [
+      "const fs = require('fs');",
+      ...(options.argsCaptureFile
+        ? [
+            `fs.writeFileSync(${JSON.stringify(options.argsCaptureFile)}, JSON.stringify(process.argv.slice(2)));`,
+          ]
+        : []),
+      `const certIdx = process.argv.indexOf('--certificate-path');`,
+      `const keyIdx = process.argv.indexOf('--private-key-path');`,
+      `fs.copyFileSync(${JSON.stringify(certFixture)}, process.argv[certIdx + 1]);`,
+      `fs.copyFileSync(${JSON.stringify(keyFixture)}, process.argv[keyIdx + 1]);`,
+    ].join('\n')
+  );
+  await fs.writeFile(
+    path.join(tmpRoot, 'bin', 'ottr-cli'),
+    `#!/bin/sh\nexec "${process.execPath}" "${ottrStubScript}" "$@"\n`,
+    { mode: 0o755 }
+  );
 }
 
 async function setupDepositFixture(
@@ -784,37 +817,26 @@ describe('genValidationFile ottr-cli invocation', () => {
     }
   }
 
-  it('invokes ottr-cli with explicit ~/.ottr paths and writes taskCreator commonName', async () => {
+  it('stages ottr-cli outputs under ~/.ottr, installs cert/key, and writes taskCreator commonName', async () => {
     await withOttrFixture('gen-val-ottr-args-', async ({ tmpRoot, outFile, spawnCli }) => {
       const argsCaptureFile = path.join(tmpRoot, 'ottr-args.json');
       const ottrDir = path.join(tmpRoot, '.ottr');
-      const expectedCertPath = path.join(ottrDir, 'device-certificate.pem');
-      const expectedKeyPath = path.join(ottrDir, 'device-certificate-key.pem');
-      const mintedCertFixture = path.join(tmpRoot, 'minted-cert.pem');
-      await fs.writeFile(
-        mintedCertFixture,
-        createSelfSignedCertificate({ sanUri: 'user:///fresh.creator@coinbase.com' }).certPem
-      );
-      const ottrStubScript = path.join(tmpRoot, 'ottr-stub.cjs');
-      await fs.writeFile(
-        ottrStubScript,
-        [
-          "const fs = require('fs');",
-          `fs.writeFileSync(${JSON.stringify(argsCaptureFile)}, JSON.stringify(process.argv.slice(2)));`,
-          `const certIdx = process.argv.indexOf('--certificate-path');`,
-          `fs.copyFileSync(${JSON.stringify(mintedCertFixture)}, process.argv[certIdx + 1]);`,
-        ].join('\n')
-      );
-      await fs.writeFile(
-        path.join(tmpRoot, 'bin', 'ottr-cli'),
-        `#!/bin/sh\nexec "${process.execPath}" "${ottrStubScript}" "$@"\n`,
-        { mode: 0o755 }
-      );
+      await writeStubOttrEnv(tmpRoot, {
+        sanUri: 'user:///fresh.creator@coinbase.com',
+        argsCaptureFile,
+      });
 
       const { exit } = await spawnCli().done;
 
       expect(exit).toEqual({ code: 0, signal: null });
-      const capturedArgs = JSON.parse(await fs.readFile(argsCaptureFile, 'utf8'));
+      const capturedArgs = JSON.parse(await fs.readFile(argsCaptureFile, 'utf8')) as string[];
+      const certIdx = capturedArgs.indexOf('--certificate-path');
+      const keyIdx = capturedArgs.indexOf('--private-key-path');
+      const stagedCertPath = capturedArgs[certIdx + 1];
+      const stagedKeyPath = capturedArgs[keyIdx + 1];
+      expect(path.dirname(stagedCertPath)).toBe(path.dirname(stagedKeyPath));
+      expect(path.dirname(path.dirname(stagedCertPath))).toBe(ottrDir);
+      expect(path.basename(path.dirname(stagedCertPath))).toMatch(/^\.tmp-/);
       expect(capturedArgs).toEqual([
         'generate',
         'device-certificate',
@@ -824,27 +846,22 @@ describe('genValidationFile ottr-cli invocation', () => {
         'us-east-1',
         '--extended-key-usage=CodeSigningCertificate',
         '--certificate-path',
-        expectedCertPath,
+        stagedCertPath,
         '--private-key-path',
-        expectedKeyPath,
+        stagedKeyPath,
+      ]);
+      expect((await fs.readdir(ottrDir)).sort()).toEqual([
+        'device-certificate-key.pem',
+        'device-certificate.pem',
       ]);
       const written = JSON.parse(await fs.readFile(outFile, 'utf8'));
       expect(written.taskOriginConfig.taskCreator.commonName).toBe('fresh.creator@coinbase.com');
     });
   });
 
-  it('fails when ottr-cli leaves or mints an ldap:/// facilitator cert instead of a user:/// cert', async () => {
+  it('fails when ottr-cli mints an ldap:/// facilitator cert instead of a user:/// cert', async () => {
     await withOttrFixture('gen-val-wrong-scheme-', async ({ tmpRoot, outFile, spawnCli }) => {
-      const ottrDir = path.join(tmpRoot, '.ottr');
-      const certPath = path.join(ottrDir, 'device-certificate.pem');
-      await fs.mkdir(ottrDir, { recursive: true });
-      await fs.writeFile(
-        certPath,
-        createSelfSignedCertificate({ sanUri: 'ldap:///base-facilitators' }).certPem
-      );
-      await fs.writeFile(path.join(tmpRoot, 'bin', 'ottr-cli'), '#!/bin/sh\nexit 0\n', {
-        mode: 0o755,
-      });
+      await writeStubOttrEnv(tmpRoot, { sanUri: 'ldap:///base-facilitators' });
 
       const { exit, stderr } = await spawnCli().done;
 
@@ -854,20 +871,12 @@ describe('genValidationFile ottr-cli invocation', () => {
     });
   });
 
-  it('fails when ottr-cli leaves an expired certificate at ~/.ottr', async () => {
+  it('fails when ottr-cli mints an expired certificate', async () => {
     await withOttrFixture('gen-val-expired-cert-', async ({ tmpRoot, outFile, spawnCli }) => {
-      const ottrDir = path.join(tmpRoot, '.ottr');
-      await fs.mkdir(ottrDir, { recursive: true });
-      await fs.writeFile(
-        path.join(ottrDir, 'device-certificate.pem'),
-        createSelfSignedCertificate({
-          sanUri: 'user:///stale.creator@coinbase.com',
-          notBefore: new Date(Date.now() - 120_000),
-          notAfter: new Date(Date.now() - 60_000),
-        }).certPem
-      );
-      await fs.writeFile(path.join(tmpRoot, 'bin', 'ottr-cli'), '#!/bin/sh\nexit 0\n', {
-        mode: 0o755,
+      await writeStubOttrEnv(tmpRoot, {
+        sanUri: 'user:///stale.creator@coinbase.com',
+        notBefore: new Date(Date.now() - 120_000),
+        notAfter: new Date(Date.now() - 60_000),
       });
 
       const { exit, stderr } = await spawnCli().done;
