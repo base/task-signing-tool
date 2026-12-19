@@ -5,12 +5,12 @@ import { X509Certificate, generateKeyPairSync, createHash } from 'crypto';
 import { fileURLToPath } from 'url';
 import { spawn } from 'child_process';
 import { HashAlgorithm } from '@sigstore/protobuf-specs';
-import { TSAWitness } from '@sigstore/sign';
 import { jest, describe, it, expect, beforeEach, afterEach } from '@jest/globals';
 import {
   verifyTaskOrigin,
   verifyAllSignatures,
   signTaskWithCert,
+  AbortableTSAWitness,
   generateDeviceCertificate,
   assertTimestampAuthorityTrustedRoot,
   parseIdentityForRole,
@@ -24,6 +24,7 @@ import {
   createSelfSignedCertificate,
   writeSelfSignedCertificate,
 } from '@/lib/__tests__/cert-helpers';
+import { startTestServer } from '@/lib/__tests__/http-helpers';
 import { waitForPidFile, waitForProcessExit } from '@/lib/__tests__/process-helpers';
 import type { TaskOriginRole } from '@/lib/types';
 
@@ -254,7 +255,9 @@ describe('signTaskWithCert', () => {
 
   beforeEach(async () => {
     directory = await fsp.mkdtemp(path.join(os.tmpdir(), 'sign-task-'));
-    jest.spyOn(TSAWitness.prototype, 'testify').mockResolvedValue({ rfc3161Timestamps: [] });
+    jest
+      .spyOn(AbortableTSAWitness.prototype, 'testify')
+      .mockResolvedValue({ rfc3161Timestamps: [] });
     jest.spyOn(console, 'log').mockImplementation(() => {});
     jest.spyOn(console, 'warn').mockImplementation(() => {});
     jest.spyOn(console, 'error').mockImplementation(() => {});
@@ -330,20 +333,29 @@ describe('signTaskWithCert', () => {
     }
 
     expect(isAbortError(caught)).toBe(true);
-    expect(TSAWitness.prototype.testify).not.toHaveBeenCalled();
+    expect(AbortableTSAWitness.prototype.testify).not.toHaveBeenCalled();
     expect(await fsp.readdir(signatureDir)).toEqual([]);
   });
 
   it('aborts an in-flight TSA request without writing a signature file', async () => {
-    let resolveTsa!: (value: { rfc3161Timestamps: [] }) => void;
-    let markTsaCalled!: () => void;
-    const tsaCalled = new Promise<void>(resolve => {
-      markTsaCalled = resolve;
+    jest.restoreAllMocks();
+    jest.spyOn(console, 'log').mockImplementation(() => {});
+    jest.spyOn(console, 'warn').mockImplementation(() => {});
+    jest.spyOn(console, 'error').mockImplementation(() => {});
+    let markFetchCalled!: () => void;
+    const fetchCalled = new Promise<void>(resolve => {
+      markFetchCalled = resolve;
     });
-    jest.spyOn(TSAWitness.prototype, 'testify').mockImplementation(() => {
-      markTsaCalled();
-      return new Promise(resolve => {
-        resolveTsa = resolve;
+    let receivedSignal: AbortSignal | null | undefined;
+    jest.spyOn(globalThis, 'fetch').mockImplementation((_input, init) => {
+      receivedSignal = init?.signal;
+      markFetchCalled();
+      return new Promise((_resolve, reject) => {
+        init?.signal?.addEventListener(
+          'abort',
+          () => reject(init.signal?.reason ?? new Error('aborted')),
+          { once: true }
+        );
       });
     });
 
@@ -357,20 +369,19 @@ describe('signTaskWithCert', () => {
     await fsp.mkdir(signatureDir);
 
     const controller = new AbortController();
+    const abortReason = new Error('Received SIGTERM');
     const signPromise = signTaskWithCert(
       taskFolder,
       signatureDir,
       certPath,
       keyPath,
       'taskCreator',
-      {
-        signal: controller.signal,
-      }
+      { signal: controller.signal }
     );
     void signPromise.catch(() => {});
 
-    await tsaCalled;
-    controller.abort(new Error('Received SIGTERM'));
+    await fetchCalled;
+    controller.abort(abortReason);
 
     let caught: unknown;
     try {
@@ -378,11 +389,127 @@ describe('signTaskWithCert', () => {
     } catch (err) {
       caught = err;
     }
-    resolveTsa({ rfc3161Timestamps: [] });
-    await new Promise(resolve => setImmediate(resolve));
 
+    expect(receivedSignal?.aborted).toBe(true);
     expect(isAbortError(caught)).toBe(true);
+    expect((caught as Error).cause).toBe(abortReason);
     expect(await fsp.readdir(signatureDir)).toEqual([]);
+  });
+});
+
+describe('AbortableTSAWitness', () => {
+  const sampleContent = {
+    $case: 'messageSignature' as const,
+    messageSignature: {
+      signature: Buffer.from('test-signature-bytes'),
+      messageDigest: { algorithm: HashAlgorithm.SHA2_256, digest: Buffer.alloc(32) },
+    },
+  };
+
+  it('posts sha256 artifactHash and returns the raw RFC3161 timestamp bytes', async () => {
+    let receivedMethod: string | undefined;
+    let receivedContentType: string | undefined;
+    let receivedBody = '';
+    const expectedTimestamp = Buffer.from([0x30, 0x82, 0x01, 0x02]);
+    const server = await startTestServer((req, res) => {
+      receivedMethod = req.method;
+      receivedContentType = req.headers['content-type'];
+      req.setEncoding('utf8');
+      req.on('data', chunk => {
+        receivedBody += chunk;
+      });
+      req.on('end', () => {
+        res.writeHead(200, { 'Content-Type': 'application/timestamp-reply' });
+        res.end(expectedTimestamp);
+      });
+    });
+    try {
+      const witness = new AbortableTSAWitness(`${server.url}/api/v1/timestamp`);
+      const result = await witness.testify(sampleContent);
+      expect(receivedMethod).toBe('POST');
+      expect(receivedContentType).toBe('application/json');
+      expect(JSON.parse(receivedBody)).toEqual({
+        artifactHash: createHash('sha256')
+          .update(new Uint8Array(sampleContent.messageSignature.signature))
+          .digest('base64'),
+        hashAlgorithm: 'sha256',
+      });
+      expect(result).toEqual({
+        rfc3161Timestamps: [{ signedTimestamp: expectedTimestamp }],
+      });
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('cancels an in-flight HTTP request and closes the socket when aborted', async () => {
+    let markRequestReceived!: () => void;
+    const requestReceived = new Promise<void>(resolve => {
+      markRequestReceived = resolve;
+    });
+    let markRequestClosed!: () => void;
+    const requestClosed = new Promise<void>(resolve => {
+      markRequestClosed = resolve;
+    });
+    const server = await startTestServer(req => {
+      req.on('close', () => markRequestClosed());
+      markRequestReceived();
+      // Intentionally keep the connection open until the client aborts.
+    });
+    try {
+      const controller = new AbortController();
+      const abortReason = new Error('Received SIGTERM');
+      const witness = new AbortableTSAWitness(`${server.url}/api/v1/timestamp`, {
+        signal: controller.signal,
+        timeoutMs: 30_000,
+      });
+      const promise = witness.testify(sampleContent);
+      void promise.catch(() => {});
+
+      await requestReceived;
+      controller.abort(abortReason);
+
+      let caught: unknown;
+      try {
+        await promise;
+      } catch (err) {
+        caught = err;
+      }
+      expect(isAbortError(caught)).toBe(true);
+      expect((caught as Error).cause).toBe(abortReason);
+      await requestClosed;
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('rejects with a timeout error when the TSA server does not respond in time', async () => {
+    const server = await startTestServer(() => {
+      // Intentionally never respond.
+    });
+    try {
+      const witness = new AbortableTSAWitness(`${server.url}/api/v1/timestamp`, {
+        timeoutMs: 75,
+      });
+      await expect(witness.testify(sampleContent)).rejects.toThrow(/timed out after 75ms/);
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('rejects with status details on non-2xx TSA responses', async () => {
+    const server = await startTestServer((_req, res) => {
+      res.writeHead(503, { 'Content-Type': 'text/plain' });
+      res.end('service unavailable');
+    });
+    try {
+      const witness = new AbortableTSAWitness(`${server.url}/api/v1/timestamp`);
+      await expect(witness.testify(sampleContent)).rejects.toThrow(
+        'TSA request failed with HTTP 503: service unavailable'
+      );
+    } finally {
+      await server.close();
+    }
   });
 });
 
@@ -590,7 +717,7 @@ describe('genTaskOriginSig CLI sign signal handling', () => {
       prefix: 'gen-task-origin-sigint-trap-',
       detached: true,
       buildOttrStub: pidFile =>
-        `#!/bin/sh\nexec "${process.execPath}" -e 'const fs = require("fs"); process.on("SIGINT", () => process.exit(130)); fs.writeFileSync(${JSON.stringify(`${pidFile}.tmp`)}, String(process.pid)); fs.renameSync(${JSON.stringify(`${pidFile}.tmp`)}, ${JSON.stringify(pidFile)}); setInterval(() => {}, 1000);'\n`,
+        `#!/bin/sh\nexec "${process.execPath}" -e 'const fs = require("fs"); const p = process.argv[1]; process.on("SIGINT", () => process.exit(130)); fs.writeFileSync(p + ".tmp", String(process.pid)); fs.renameSync(p + ".tmp", p); setInterval(() => {}, 1000);' "${pidFile}"\n`,
       sendSignal: childPid => process.kill(-childPid, 'SIGINT'),
     });
 

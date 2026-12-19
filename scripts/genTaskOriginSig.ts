@@ -4,8 +4,14 @@ import { fileURLToPath } from 'url';
 import { parseArgs } from 'node:util';
 import { promises as fs, realpathSync } from 'fs';
 import { X509Certificate, createSign, createHash, createPrivateKey } from 'crypto';
-import { MessageSignatureBundleBuilder, TSAWitness } from '@sigstore/sign';
-import type { Signer, Signature } from '@sigstore/sign';
+import { MessageSignatureBundleBuilder } from '@sigstore/sign';
+import type {
+  Signer,
+  Signature,
+  SignatureBundle,
+  VerificationMaterial,
+  Witness,
+} from '@sigstore/sign';
 import { bundleToJSON } from '@sigstore/bundle';
 import { pem as pemUtils } from '@sigstore/core';
 import { HashAlgorithm } from '@sigstore/protobuf-specs';
@@ -25,6 +31,7 @@ import type { TaskOriginRole } from '@/lib/types';
 
 const TSA_BASE_URL = 'https://timestamp.sigstore.dev';
 const TSA_TIMESTAMP_PATH = '/api/v1/timestamp';
+const DEFAULT_TSA_TIMEOUT_MS = 30_000;
 
 const DEVICE_CERT = 'device-certificate.pem';
 const DEVICE_CERT_KEY = 'device-certificate-key.pem';
@@ -240,36 +247,53 @@ class DeviceCertificateSigner implements Signer {
   }
 }
 
-async function raceWithAbort<T>(
-  promise: Promise<T>,
-  signal: AbortSignal | undefined,
-  message: string
-): Promise<T> {
-  if (!signal) {
-    return promise;
-  }
-  throwIfAborted(signal, message);
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => {
-      reject(
-        createAbortError(
-          message,
-          signal.reason !== undefined ? { cause: signal.reason } : undefined
-        )
-      );
-    };
-    signal.addEventListener('abort', onAbort, { once: true });
-    promise.then(
-      value => {
-        signal.removeEventListener('abort', onAbort);
-        resolve(value);
-      },
-      err => {
-        signal.removeEventListener('abort', onAbort);
-        reject(err);
+export class AbortableTSAWitness implements Witness {
+  constructor(
+    private readonly url: string,
+    private readonly options: { signal?: AbortSignal; timeoutMs?: number } = {}
+  ) {}
+
+  async testify(content: SignatureBundle): Promise<VerificationMaterial> {
+    const { signal, timeoutMs = DEFAULT_TSA_TIMEOUT_MS } = this.options;
+    throwIfAborted(signal, 'Task signing was aborted.');
+
+    const signature =
+      content.$case === 'dsseEnvelope'
+        ? content.dsseEnvelope.signatures[0].sig
+        : content.messageSignature.signature;
+    const artifactHash = createHash('sha256').update(new Uint8Array(signature)).digest('base64');
+
+    const timeoutSignal = AbortSignal.timeout(timeoutMs);
+    const requestSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+
+    try {
+      const response = await fetch(this.url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ artifactHash, hashAlgorithm: 'sha256' }),
+        signal: requestSignal,
+      });
+      if (!response.ok) {
+        const body = (await response.text().catch(() => '')).trim().slice(0, 500);
+        throw new Error(
+          `TSA request failed with HTTP ${response.status}${body ? `: ${body}` : ''}`
+        );
       }
-    );
-  });
+      const signedTimestamp = Buffer.from(await response.arrayBuffer());
+      return { rfc3161Timestamps: [{ signedTimestamp }] };
+    } catch (error) {
+      if (signal?.aborted) {
+        throw createAbortError(
+          'Task signing was aborted.',
+          signal.reason !== undefined ? { cause: signal.reason } : undefined
+        );
+      }
+      if (timeoutSignal.aborted) {
+        throw new Error(`TSA request to ${this.url} timed out after ${timeoutMs}ms.`);
+      }
+      throw error;
+    }
+  }
 }
 
 /**
@@ -310,14 +334,10 @@ export async function signTaskWithCert(
   const { nodeDigest, sigstoreAlgorithm } = resolveSignatureHash(keyPem);
   const bundler = new MessageSignatureBundleBuilder({
     signer: new DeviceCertificateSigner(keyPem, pemUtils.fromDER(certificateChain[0]), nodeDigest),
-    witnesses: [new TSAWitness({ tsaBaseURL: TSA_BASE_URL })],
+    witnesses: [new AbortableTSAWitness(`${TSA_BASE_URL}${TSA_TIMESTAMP_PATH}`, { signal })],
   });
 
-  const bundle = await raceWithAbort(
-    bundler.create({ data: tarball }),
-    signal,
-    'Task signing was aborted.'
-  );
+  const bundle = await bundler.create({ data: tarball });
 
   if (bundle.content.$case === 'messageSignature') {
     bundle.content.messageSignature.messageDigest = {
