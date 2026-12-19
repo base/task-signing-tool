@@ -1,9 +1,9 @@
 import os from 'os';
 import path from 'path';
-import { readFileSync, writeFileSync, promises as fsp } from 'fs';
+import { readFileSync, promises as fsp } from 'fs';
 import { X509Certificate, generateKeyPairSync, createHash } from 'crypto';
 import { fileURLToPath } from 'url';
-import forge from 'node-forge';
+import { spawn } from 'child_process';
 import { HashAlgorithm } from '@sigstore/protobuf-specs';
 import { TSAWitness } from '@sigstore/sign';
 import { jest, describe, it, expect, beforeEach, afterEach } from '@jest/globals';
@@ -11,17 +11,23 @@ import {
   verifyTaskOrigin,
   verifyAllSignatures,
   signTaskWithCert,
-  assertURIPrefix,
   assertTimestampAuthorityTrustedRoot,
-  parseIdentityFromCertificate,
+  parseIdentityForRole,
   parseCertificateChainPEM,
   resolveSignatureHash,
   FacilitatorType,
 } from '../scripts/genTaskOriginSig';
 import { buildDeterministicTarballBuffer } from '../src/lib/task-origin-validate';
+import {
+  createSelfSignedCertificate,
+  writeSelfSignedCertificate,
+} from '@/lib/__tests__/cert-helpers';
+import { waitForPidFile, waitForProcessExit } from '@/lib/__tests__/process-helpers';
+import type { TaskOriginRole } from '@/lib/types';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const FIXTURES_DIR = path.resolve(__dirname, 'fixtures');
+const GEN_TASK_ORIGIN_SIG_SCRIPT = path.resolve(__dirname, '../scripts/genTaskOriginSig.ts');
 const VALID_TASK_FOLDER = path.join(FIXTURES_DIR, 'valid-task', 'config', 'chain1');
 const VALID_SIGNATURES_DIR = path.join(FIXTURES_DIR, 'signatures/valid');
 const INVALID_SIGNATURES_DIR = path.join(FIXTURES_DIR, 'signatures/invalid');
@@ -30,16 +36,49 @@ const MISSING_SIGNATURES_DIR = path.join(FIXTURES_DIR, 'signatures/missing');
 const TASK_CREATOR_EMAIL = 'alexis.williams.1@coinbase.com';
 const WRONG_TASK_CREATOR_EMAIL = 'test@test.com';
 
-describe('parseIdentityFromCertificate', () => {
-  it.each<[string, string]>([
-    ['creator-signature.json', TASK_CREATOR_EMAIL],
-    ['base-facilitator-signature.json', 'base-facilitators'],
-    ['base-sc-facilitator-signature.json', 'base-sc-facilitators'],
-  ])('strips the user:/// or ldap:/// scheme from %s', (fixtureFile, expectedIdentity) => {
+describe('parseIdentityForRole', () => {
+  it.each<[string, TaskOriginRole, string]>([
+    ['creator-signature.json', 'taskCreator', TASK_CREATOR_EMAIL],
+    ['base-facilitator-signature.json', 'baseFacilitator', 'base-facilitators'],
+    ['base-sc-facilitator-signature.json', 'securityCouncilFacilitator', 'base-sc-facilitators'],
+  ])('strips the expected SAN URI scheme from %s for %s', (fixtureFile, role, expectedIdentity) => {
     const certificate = parseEndEntityCertificate(path.join(VALID_SIGNATURES_DIR, fixtureFile));
-    const identity = parseIdentityFromCertificate(certificate);
+    expect(parseIdentityForRole(certificate, role)).toBe(expectedIdentity);
+  });
 
-    expect(identity).toBe(expectedIdentity);
+  it('rejects certificates whose SAN URI scheme does not match the role', () => {
+    const creatorCert = parseEndEntityCertificate(
+      path.join(VALID_SIGNATURES_DIR, 'creator-signature.json')
+    );
+    const facilitatorCert = parseEndEntityCertificate(
+      path.join(VALID_SIGNATURES_DIR, 'base-facilitator-signature.json')
+    );
+    expect(() => parseIdentityForRole(creatorCert, 'baseFacilitator')).toThrow(
+      'does not use the expected "ldap:///" scheme'
+    );
+    expect(() => parseIdentityForRole(facilitatorCert, 'taskCreator')).toThrow(
+      'does not use the expected "user:///" scheme'
+    );
+  });
+
+  it('rejects facilitator certificates whose LDAP group does not match the role', () => {
+    const baseCert = parseEndEntityCertificate(
+      path.join(VALID_SIGNATURES_DIR, 'base-facilitator-signature.json')
+    );
+    const scCert = parseEndEntityCertificate(
+      path.join(VALID_SIGNATURES_DIR, 'base-sc-facilitator-signature.json')
+    );
+    expect(() => parseIdentityForRole(baseCert, 'securityCouncilFacilitator')).toThrow(
+      'does not match expected group "base-sc-facilitators"'
+    );
+    expect(() => parseIdentityForRole(scCert, 'baseFacilitator')).toThrow(
+      'does not match expected group "base-facilitators"'
+    );
+  });
+
+  it('rejects certificates without a user:/// or ldap:/// SAN URI', () => {
+    const certificate = new X509Certificate(createSelfSignedCertificate().certPem);
+    expect(() => parseIdentityForRole(certificate, 'taskCreator')).toThrow();
   });
 });
 
@@ -229,10 +268,9 @@ describe('signTaskWithCert', () => {
       name.startsWith('task-origin-')
     );
     const cwdBefore = (await fsp.readdir(process.cwd())).filter(name => name.endsWith('.tar'));
-    const { keyPath, certPath } = generateSelfSignedCertificate(
-      directory,
-      'user:///test@example.com'
-    );
+    const { keyPath, certPath } = writeSelfSignedCertificate(directory, {
+      sanUri: 'user:///test@example.com',
+    });
     const taskFolder = path.join(directory, 'task');
     await fsp.mkdir(path.join(taskFolder, 'lib'), { recursive: true });
     await fsp.writeFile(path.join(taskFolder, 'task.json'), '{}');
@@ -268,50 +306,129 @@ describe('signTaskWithCert', () => {
   });
 });
 
-describe('assertURIPrefix', () => {
-  let directory: string;
-
-  beforeEach(async () => {
-    directory = await fsp.mkdtemp(path.join(os.tmpdir(), 'assert-uri-'));
-  });
-
-  afterEach(async () => {
-    await fsp.rm(directory, { recursive: true, force: true });
-  });
-
-  it('successfully asserts user:/// URI prefix for task creator', async () => {
-    const certPath = await writeFixtureLeafCertificate(
-      path.join(VALID_SIGNATURES_DIR, 'creator-signature.json'),
-      directory
-    );
-    await expect(assertURIPrefix(certPath, 'taskCreator')).resolves.toBeUndefined();
-  });
-
-  it('fails to assert user:/// URI prefix for facilitator role', async () => {
-    const certPath = await writeFixtureLeafCertificate(
-      path.join(VALID_SIGNATURES_DIR, 'creator-signature.json'),
-      directory
-    );
-    await expect(assertURIPrefix(certPath, 'baseFacilitator')).rejects.toThrow();
-  });
-
-  it('successfully asserts ldap:/// URI prefix for base facilitator', async () => {
-    const certPath = await writeFixtureLeafCertificate(
-      path.join(VALID_SIGNATURES_DIR, 'base-facilitator-signature.json'),
-      directory
-    );
-    await expect(assertURIPrefix(certPath, 'baseFacilitator')).resolves.toBeUndefined();
-  });
-
-  it('fails to assert certificate has no user:/// or ldap:/// URI prefix', async () => {
-    const { certPath } = generateSelfSignedCertificate(directory);
-    await expect(assertURIPrefix(certPath, 'taskCreator')).rejects.toThrow();
-  });
-});
-
 describe('assertTimestampAuthorityTrustedRoot', () => {
   it('does not throw when the configured TSA matches the bundled trusted root', () => {
     expect(() => assertTimestampAuthorityTrustedRoot()).not.toThrow();
+  });
+});
+
+describe('genTaskOriginSig CLI sign signal handling', () => {
+  it('aborts an in-flight ottr-cli run on SIGTERM and exits 143', async () => {
+    const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'gen-task-origin-sigterm-'));
+    const binDir = path.join(tmpRoot, 'bin');
+    const pidFile = path.join(tmpRoot, 'ottr.pid');
+    await fsp.mkdir(binDir, { recursive: true });
+    await fsp.writeFile(
+      path.join(binDir, 'ottr-cli'),
+      `#!/bin/sh\necho $$ > "${pidFile}.tmp" && mv "${pidFile}.tmp" "${pidFile}"\nexec sleep 60\n`,
+      { mode: 0o755 }
+    );
+
+    const child = spawn(
+      'node',
+      ['--import', 'tsx', GEN_TASK_ORIGIN_SIG_SCRIPT, 'sign', '--task-folder', VALID_TASK_FOLDER],
+      {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: {
+          ...process.env,
+          PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ''}`,
+          HOME: tmpRoot,
+        },
+      }
+    );
+    let stderr = '';
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (chunk: string) => {
+      stderr += chunk;
+    });
+    const done = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(resolve => {
+      child.once('close', (code, signal) => resolve({ code, signal }));
+    });
+
+    let ottrPid: number | undefined;
+    try {
+      ottrPid = await waitForPidFile(pidFile, 15_000);
+      child.kill('SIGTERM');
+      const exit = await done;
+
+      expect(exit).toEqual({ code: 128 + os.constants.signals.SIGTERM, signal: null });
+      expect(stderr).toContain('Aborted by SIGTERM');
+      await expect(waitForProcessExit(ottrPid, 5_000)).resolves.toBe(true);
+    } finally {
+      if (ottrPid) {
+        try {
+          process.kill(ottrPid, 'SIGKILL');
+        } catch {
+          // Already terminated.
+        }
+      }
+      child.kill('SIGKILL');
+      await fsp.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('aborts cleanly on foreground process-group SIGINT and exits 130 without spurious errors', async () => {
+    const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), 'gen-task-origin-sigint-'));
+    const binDir = path.join(tmpRoot, 'bin');
+    const pidFile = path.join(tmpRoot, 'ottr.pid');
+    await fsp.mkdir(binDir, { recursive: true });
+    await fsp.writeFile(
+      path.join(binDir, 'ottr-cli'),
+      `#!/bin/sh\necho $$ > "${pidFile}.tmp" && mv "${pidFile}.tmp" "${pidFile}"\nexec sleep 60\n`,
+      { mode: 0o755 }
+    );
+
+    // detached: true puts the CLI and its interactive ottr-cli child in a dedicated process
+    // group so process.kill(-child.pid, 'SIGINT') mirrors terminal Ctrl-C delivery to both.
+    const child = spawn(
+      'node',
+      ['--import', 'tsx', GEN_TASK_ORIGIN_SIG_SCRIPT, 'sign', '--task-folder', VALID_TASK_FOLDER],
+      {
+        detached: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: {
+          ...process.env,
+          PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ''}`,
+          HOME: tmpRoot,
+        },
+      }
+    );
+    let stderr = '';
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (chunk: string) => {
+      stderr += chunk;
+    });
+    const done = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(resolve => {
+      child.once('close', (code, signal) => resolve({ code, signal }));
+    });
+
+    let ottrPid: number | undefined;
+    try {
+      ottrPid = await waitForPidFile(pidFile, 15_000);
+      process.kill(-child.pid!, 'SIGINT');
+      const exit = await done;
+
+      expect(exit).toEqual({ code: 128 + os.constants.signals.SIGINT, signal: null });
+      expect(stderr).toContain('Aborted by SIGINT');
+      expect(stderr).not.toContain('Error:');
+      await expect(waitForProcessExit(ottrPid, 5_000)).resolves.toBe(true);
+    } finally {
+      if (ottrPid) {
+        try {
+          process.kill(ottrPid, 'SIGKILL');
+        } catch {
+          // Already terminated.
+        }
+      }
+      if (child.pid) {
+        try {
+          process.kill(-child.pid, 'SIGKILL');
+        } catch {
+          // Already terminated.
+        }
+      }
+      await fsp.rm(tmpRoot, { recursive: true, force: true });
+    }
   });
 });
 
@@ -319,46 +436,6 @@ function parseEndEntityCertificate(bundlePath: string): X509Certificate {
   const bundle = JSON.parse(readFileSync(bundlePath, 'utf8'));
   const rawBytes = bundle.verificationMaterial.x509CertificateChain.certificates[0].rawBytes;
   return new X509Certificate(new Uint8Array(Buffer.from(rawBytes, 'base64')));
-}
-
-// Self-Signed Certificate generated with RSA Key Pair, the default behavior
-// is to sign using a ECDSA P-384 Key but it is not supported with node-forge.
-function generateSelfSignedCertificate(
-  directory: string,
-  sanUri?: string
-): { keyPath: string; certPath: string } {
-  const keys = forge.pki.rsa.generateKeyPair(2048);
-  const cert = forge.pki.createCertificate();
-  cert.publicKey = keys.publicKey;
-  cert.serialNumber = '01';
-  cert.validity.notBefore = new Date();
-  cert.validity.notAfter = new Date(Date.now() + 24 * 60 * 60 * 1000);
-
-  const subject = [{ name: 'commonName', value: 'test-signer' }];
-  cert.setSubject(subject);
-  cert.setIssuer(subject); // Self-Signed
-  cert.setExtensions([
-    { name: 'basicConstraints', cA: false },
-    { name: 'keyUsage', digitalSignature: true },
-    {
-      name: 'subjectAltName',
-      altNames: [sanUri ? { type: 6, value: sanUri } : { type: 2, value: 'test-signer' }],
-    },
-  ]);
-  cert.sign(keys.privateKey, forge.md.sha256.create());
-
-  const keyPath = path.join(directory, 'key.pem');
-  const certPath = path.join(directory, 'certificate.pem');
-  writeFileSync(keyPath, forge.pki.privateKeyToPem(keys.privateKey));
-  writeFileSync(certPath, forge.pki.certificateToPem(cert));
-
-  return { keyPath, certPath };
-}
-
-async function writeFixtureLeafCertificate(bundlePath: string, directory: string): Promise<string> {
-  const certificatePath = path.join(directory, 'leaf.pem');
-  await fsp.writeFile(certificatePath, parseEndEntityCertificate(bundlePath).toString());
-  return certificatePath;
 }
 
 // Returns the full certificate chain from a Sigstore bundle as a PEM string,

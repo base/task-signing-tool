@@ -3,7 +3,7 @@ import { promises as fs } from 'fs';
 import os from 'os';
 import path from 'path';
 import { isAbortError } from '../abort';
-import { CommandTimeoutError, runCommand, tailOutput } from '../subprocess';
+import { CommandTimeoutError, runCommand, runInteractiveCommand, tailOutput } from '../subprocess';
 import { waitForFile, waitForPidFile, waitForProcessExit } from './process-helpers';
 
 describe('runCommand', () => {
@@ -321,6 +321,159 @@ describe('runCommand', () => {
       }
       await fs.rm(tempDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('runInteractiveCommand', () => {
+  it('rejects cleanly when spawning a nonexistent binary (ENOENT)', async () => {
+    await expect(
+      runInteractiveCommand({
+        command: 'definitely-not-a-real-binary-xyz-12345',
+        args: [],
+      })
+    ).rejects.toThrow(/ENOENT/);
+  });
+
+  it('reports exit code and cleans up its exit listener on settle', async () => {
+    const beforeExit = process.listenerCount('exit');
+    const runPromise = runInteractiveCommand({
+      command: '/bin/sh',
+      args: ['-c', 'sleep 0.05; exit 7'],
+    });
+    expect(process.listenerCount('exit')).toBe(beforeExit + 1);
+    await expect(runPromise).resolves.toEqual({ code: 7, signal: null });
+    expect(process.listenerCount('exit')).toBe(beforeExit);
+  });
+
+  it('reports signal when a child is terminated externally', async () => {
+    const result = await runInteractiveCommand({
+      command: '/bin/sh',
+      args: ['-c', 'kill -TERM $$'],
+    });
+    expect(result).toEqual({ code: null, signal: 'SIGTERM' });
+  });
+
+  it('rejects immediately without spawning when signal is already aborted and preserves cause', async () => {
+    const controller = new AbortController();
+    const abortReason = new Error('shutdown');
+    controller.abort(abortReason);
+    let caught: unknown;
+    try {
+      await runInteractiveCommand({
+        command: 'definitely-not-a-real-binary-xyz-12345',
+        signal: controller.signal,
+      });
+    } catch (err) {
+      caught = err;
+    }
+    expect(isAbortError(caught)).toBe(true);
+    expect((caught as Error).cause).toBe(abortReason);
+  });
+
+  it('settles on SIGTERM before killGraceMs when AbortSignal aborts', async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'interactive-sigterm-'));
+    const pidFile = path.join(tempDir, 'child.pid');
+    const controller = new AbortController();
+    let childPid: number | undefined;
+    try {
+      const runPromise = runInteractiveCommand({
+        command: '/bin/sh',
+        args: ['-c', 'echo $$ > "$1.tmp" && mv "$1.tmp" "$1"; exec sleep 60', '_', pidFile],
+        killGraceMs: 10_000,
+        signal: controller.signal,
+      });
+      void runPromise.catch(() => {});
+      childPid = await waitForPidFile(pidFile);
+      const startedAt = Date.now();
+      controller.abort();
+      await expect(runPromise).rejects.toThrow(/was aborted/);
+      expect(Date.now() - startedAt).toBeLessThan(5000);
+      await expect(waitForProcessExit(childPid)).resolves.toBe(true);
+    } finally {
+      if (childPid) {
+        try {
+          process.kill(childPid, 'SIGKILL');
+        } catch {
+          // Already terminated.
+        }
+      }
+      await fs.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('escalates to SIGKILL after killGraceMs when the child ignores SIGTERM', async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'interactive-sigkill-'));
+    const pidFile = path.join(tempDir, 'child.pid');
+    const controller = new AbortController();
+    let childPid: number | undefined;
+    try {
+      const runPromise = runInteractiveCommand({
+        command: '/bin/sh',
+        args: [
+          '-c',
+          'trap "" TERM; echo $$ > "$1.tmp" && mv "$1.tmp" "$1"; exec sleep 60',
+          '_',
+          pidFile,
+        ],
+        killGraceMs: 150,
+        signal: controller.signal,
+      });
+      void runPromise.catch(() => {});
+      childPid = await waitForPidFile(pidFile);
+      const beforeExit = process.listenerCount('exit');
+      controller.abort();
+      await expect(runPromise).rejects.toThrow(/was aborted/);
+      await expect(waitForProcessExit(childPid)).resolves.toBe(true);
+      expect(process.listenerCount('exit')).toBe(beforeExit - 1);
+    } finally {
+      if (childPid) {
+        try {
+          process.kill(childPid, 'SIGKILL');
+        } catch {
+          // Already terminated.
+        }
+      }
+      await fs.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('treats a shutdown-signal child exit as AbortError when AbortSignal fires right after close', async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'interactive-sigint-race-'));
+    const readyFile = path.join(tempDir, 'ready');
+    const controller = new AbortController();
+    const abortReason = new Error('Received SIGINT');
+    try {
+      const runPromise = runInteractiveCommand({
+        command: '/bin/sh',
+        args: ['-c', 'touch "$1"; kill -INT $$', '_', readyFile],
+        signal: controller.signal,
+      });
+      void runPromise.catch(() => {});
+      await waitForFile(readyFile);
+      await new Promise(resolve => setTimeout(resolve, 20));
+      controller.abort(abortReason);
+
+      let caught: unknown;
+      try {
+        await runPromise;
+      } catch (err) {
+        caught = err;
+      }
+      expect(isAbortError(caught)).toBe(true);
+      expect((caught as Error).cause).toBe(abortReason);
+    } finally {
+      await fs.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('resolves external shutdown signal when AbortSignal is provided but never aborts', async () => {
+    const controller = new AbortController();
+    const result = await runInteractiveCommand({
+      command: '/bin/sh',
+      args: ['-c', 'kill -INT $$'],
+      signal: controller.signal,
+    });
+    expect(result).toEqual({ code: null, signal: 'SIGINT' });
   });
 });
 

@@ -224,7 +224,15 @@ async function main() {
     }
   }
 
-  const { identity } = await generateDeviceCertificate(undefined);
+  const certResult = await runWithShutdownSignals(signal =>
+    generateDeviceCertificate(undefined, { signal })
+  );
+  if (certResult.aborted) {
+    console.error(`Aborted by ${certResult.signal}`);
+    process.exitCode = certResult.exitCode;
+    return;
+  }
+  const { identity } = certResult.value;
   const resultWithTaskOrigin = {
     ...resultWithL2Gas,
     taskOriginConfig: {
