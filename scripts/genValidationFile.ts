@@ -71,7 +71,7 @@ Required flags:
 Optional flags:
   --ledger-id, -l      Ledger account index to use in the validation JSON (defaults to 0)
   --out, -o            Output file path for the resulting JSON (defaults to stdout)
-  --creator-email <email> Task creator email for taskOriginConfig (skips local cert lookup/minting)
+  --creator-email      Task creator email for taskOriginConfig (skips local cert lookup/minting)
   --estimate-l2-gas    Enable L2 gas estimation (automatically adds -vvvv to forge command)
   --l2-rpc-url <url>   L2 RPC URL for gas estimation (required with --estimate-l2-gas)
   --l2-gas-buffer      Buffer percentage to add to estimated L2 gas (defaults to 20)

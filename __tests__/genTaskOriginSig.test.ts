@@ -484,6 +484,48 @@ describe('readLocalTaskCreatorIdentity', () => {
     });
   });
 
+  it('tolerates up to 60s of local clock lag on certificate notBefore', async () => {
+    const now = new Date('2026-06-15T12:00:00Z');
+    const withinSkewPath = path.join(directory, 'within-skew.pem');
+    await fsp.writeFile(
+      withinSkewPath,
+      createSelfSignedCertificate({
+        sanUri: 'user:///alice@coinbase.com',
+        notBefore: new Date('2026-06-15T12:01:00Z'),
+        notAfter: new Date('2026-06-16T12:01:00Z'),
+      }).certPem
+    );
+    await expect(readLocalTaskCreatorIdentity(withinSkewPath, { now })).resolves.toEqual({
+      status: 'valid',
+      certPath: withinSkewPath,
+      identity: 'alice@coinbase.com',
+    });
+
+    const beyondSkewPath = path.join(directory, 'beyond-skew.pem');
+    await fsp.writeFile(
+      beyondSkewPath,
+      createSelfSignedCertificate({
+        sanUri: 'user:///alice@coinbase.com',
+        notBefore: new Date('2026-06-15T12:01:01Z'),
+        notAfter: new Date('2026-06-16T12:01:01Z'),
+      }).certPem
+    );
+    await expect(readLocalTaskCreatorIdentity(beyondSkewPath, { now })).resolves.toEqual({
+      status: 'skipped',
+      certPath: beyondSkewPath,
+      reason: 'certificate is not yet valid',
+    });
+  });
+
+  it('rejects an invalid now date with RangeError', async () => {
+    const { certPath } = writeSelfSignedCertificate(directory, {
+      sanUri: 'user:///alice@coinbase.com',
+    });
+    await expect(
+      readLocalTaskCreatorIdentity(certPath, { now: new Date('invalid') })
+    ).rejects.toThrow(RangeError);
+  });
+
   it('skips ldap:/// facilitator certificates', async () => {
     const { certPath } = writeSelfSignedCertificate(directory, {
       sanUri: 'ldap:///base-facilitators',

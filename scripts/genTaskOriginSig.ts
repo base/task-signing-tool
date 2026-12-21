@@ -154,6 +154,9 @@ export type LocalTaskCreatorIdentityResult =
   | { status: 'missing'; certPath: string }
   | { status: 'skipped'; certPath: string; reason: string };
 
+// OTTR issues device certificates without backdating notBefore; tolerate up to 60s of local clock lag.
+const LOCAL_CERT_NOT_BEFORE_SKEW_MS = 60_000;
+
 /**
  * Reads the task creator email (`user:///` SAN URI) from an existing, unexpired
  * local device certificate. Intended only for populating `taskCreator.commonName`
@@ -165,6 +168,10 @@ export async function readLocalTaskCreatorIdentity(
 ): Promise<LocalTaskCreatorIdentityResult> {
   const signal = options?.signal;
   throwIfAborted(signal, 'Local device certificate lookup was aborted.');
+  const nowMs = (options?.now ?? new Date()).getTime();
+  if (Number.isNaN(nowMs)) {
+    throw new RangeError('Invalid now date');
+  }
 
   let pem: string;
   try {
@@ -186,13 +193,12 @@ export async function readLocalTaskCreatorIdentity(
     return { status: 'skipped', certPath, reason: 'malformed certificate' };
   }
 
-  const nowMs = (options?.now ?? new Date()).getTime();
   const validFromMs = Date.parse(certificate.validFrom);
   const validToMs = Date.parse(certificate.validTo);
-  if (Number.isNaN(nowMs) || Number.isNaN(validFromMs) || Number.isNaN(validToMs)) {
+  if (Number.isNaN(validFromMs) || Number.isNaN(validToMs)) {
     return { status: 'skipped', certPath, reason: 'invalid certificate validity dates' };
   }
-  if (nowMs < validFromMs) {
+  if (nowMs + LOCAL_CERT_NOT_BEFORE_SKEW_MS < validFromMs) {
     return { status: 'skipped', certPath, reason: 'certificate is not yet valid' };
   }
   if (nowMs >= validToMs) {
