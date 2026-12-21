@@ -7,6 +7,7 @@ import {
 } from '@/lib/forge-command';
 import { findContractDeploymentsRootFrom } from '@/lib/task-catalog';
 import { runWithShutdownSignals } from '@/lib/shutdown-signals';
+import { isAbortError, throwIfAborted } from '@/lib/abort';
 import { L2GasEstimator } from '@/lib/l2-gas-estimator';
 import { validateHttpRpcUrl } from '@/lib/rpc';
 import { writeFileSync, mkdirSync } from 'fs';
@@ -154,96 +155,97 @@ async function main() {
   // Standby tasks live under `<repo>/standby/evm/...` and are run with `--workdir <repo>/active/evm`.
   const allowedDir = findContractDeploymentsRootFrom(workdir) ?? workdir;
 
-  const sdc = new StateDiffClient(ledgerId, allowedDir);
-  const sim = await runWithShutdownSignals(signal =>
-    sdc.simulate(rpcUrl, forgeCmd.parts, workdir, { signal })
-  );
-  if (sim.aborted) {
-    console.error(`Aborted by ${sim.signal}`);
-    process.exitCode = sim.exitCode;
-    return;
-  }
-  const { result, forgeOutput, forgeOutputTruncated } = sim.value;
+  const runResult = await runWithShutdownSignals(async signal => {
+    const sdc = new StateDiffClient(ledgerId, allowedDir);
+    const { result, forgeOutput, forgeOutputTruncated } = await sdc.simulate(
+      rpcUrl,
+      forgeCmd.parts,
+      workdir,
+      { signal }
+    );
 
-  // Optionally estimate L2 gas for deposit transactions
-  let resultWithL2Gas = result;
-  if (estimateL2Gas && l2RpcUrl) {
-    console.log('\n📊 L2 Gas Estimation enabled');
+    // Optionally estimate L2 gas for deposit transactions
+    let resultWithL2Gas = result;
+    if (estimateL2Gas && l2RpcUrl) {
+      console.log('\n📊 L2 Gas Estimation enabled');
 
-    try {
-      const estimator = new L2GasEstimator();
+      try {
+        const estimator = new L2GasEstimator();
 
-      // Extract deposit transaction from TransactionDeposited event in forge output
-      const deposit = estimator.extractDepositFromForgeOutput(forgeOutput, {
-        truncated: forgeOutputTruncated,
-      });
+        // Extract deposit transaction from TransactionDeposited event in forge output
+        const deposit = estimator.extractDepositFromForgeOutput(forgeOutput, {
+          truncated: forgeOutputTruncated,
+        });
 
-      if (!deposit) {
-        console.error('❌ Could not extract TransactionDeposited event from forge output');
-        console.log('⚠️  Continuing without L2 gas estimation');
-      } else {
-        // Estimate L2 gas using viem under shutdown signal handling
-        const gasEstimation = await runWithShutdownSignals(signal =>
-          estimator.estimateL2Gas(l2RpcUrl, deposit, { signal })
-        );
-        if (gasEstimation.aborted) {
-          console.error(`Aborted by ${gasEstimation.signal}`);
-          process.exitCode = gasEstimation.exitCode;
-          return;
+        if (!deposit) {
+          console.error('❌ Could not extract TransactionDeposited event from forge output');
+          console.log('⚠️  Continuing without L2 gas estimation');
+        } else {
+          // Estimate L2 gas using viem under shutdown signal handling
+          const gasUsed = await estimator.estimateL2Gas(l2RpcUrl, deposit, { signal });
+
+          const recommendedGasLimit = (gasUsed * BigInt(100 + l2GasBuffer)) / BigInt(100);
+
+          console.log(`\n✅ L2 Gas Estimation Complete:`);
+          console.log(`   Estimated gas: ${gasUsed}`);
+          console.log(`   Buffer: ${l2GasBuffer}%`);
+          console.log(`   Recommended L2_GAS_LIMIT: ${recommendedGasLimit}`);
+
+          // Set or replace L2_GAS_LIMIT in the command's env prefix so an existing assignment cannot shadow it
+          const updatedCmd = formatForgeCommand(
+            setForgeCommandEnv(forgeCmd, 'L2_GAS_LIMIT', recommendedGasLimit.toString())
+          );
+
+          resultWithL2Gas = {
+            ...result,
+            cmd: updatedCmd,
+            l2GasEstimation: {
+              estimatedGas: gasUsed.toString(),
+              buffer: l2GasBuffer,
+              recommendedGasLimit: recommendedGasLimit.toString(),
+            },
+          };
         }
-        const gasUsed = gasEstimation.value;
-
-        const recommendedGasLimit = (gasUsed * BigInt(100 + l2GasBuffer)) / BigInt(100);
-
-        console.log(`\n✅ L2 Gas Estimation Complete:`);
-        console.log(`   Estimated gas: ${gasUsed}`);
-        console.log(`   Buffer: ${l2GasBuffer}%`);
-        console.log(`   Recommended L2_GAS_LIMIT: ${recommendedGasLimit}`);
-
-        // Set or replace L2_GAS_LIMIT in the command's env prefix so an existing assignment cannot shadow it
-        const updatedCmd = formatForgeCommand(
-          setForgeCommandEnv(forgeCmd, 'L2_GAS_LIMIT', recommendedGasLimit.toString())
+      } catch (error) {
+        if (isAbortError(error)) {
+          throw error;
+        }
+        console.error(
+          '❌ L2 gas estimation failed:',
+          error instanceof Error ? error.message : String(error)
         );
-
-        resultWithL2Gas = {
-          ...result,
-          cmd: updatedCmd,
-          l2GasEstimation: {
-            estimatedGas: gasUsed.toString(),
-            buffer: l2GasBuffer,
-            recommendedGasLimit: recommendedGasLimit.toString(),
-          },
-        };
+        console.log('⚠️  Continuing without L2 gas estimation');
       }
-    } catch (error) {
-      console.error(
-        '❌ L2 gas estimation failed:',
-        error instanceof Error ? error.message : String(error)
-      );
-      console.log('⚠️  Continuing without L2 gas estimation');
     }
-  }
 
-  const { identity } = await generateDeviceCertificate(undefined);
-  const resultWithTaskOrigin = {
-    ...resultWithL2Gas,
-    taskOriginConfig: {
-      taskCreator: {
-        commonName: identity,
+    const { identity } = await generateDeviceCertificate(undefined, { signal });
+    const resultWithTaskOrigin = {
+      ...resultWithL2Gas,
+      taskOriginConfig: {
+        taskCreator: {
+          commonName: identity,
+        },
       },
-    },
-  };
+    };
 
-  const output = JSON.stringify(resultWithTaskOrigin, null, 2);
+    const output = JSON.stringify(resultWithTaskOrigin, null, 2);
+    throwIfAborted(signal);
 
-  if (outFlag) {
-    const outPath = path.resolve(process.cwd(), outFlag);
-    const outDir = path.dirname(outPath);
-    mkdirSync(outDir, { recursive: true });
-    writeFileSync(outPath, output + '\n');
-    console.log(`Wrote validation JSON to: ${outPath}`);
-  } else {
-    console.log(output);
+    if (outFlag) {
+      const outPath = path.resolve(process.cwd(), outFlag);
+      const outDir = path.dirname(outPath);
+      mkdirSync(outDir, { recursive: true });
+      writeFileSync(outPath, output + '\n');
+      console.log(`Wrote validation JSON to: ${outPath}`);
+    } else {
+      console.log(output);
+    }
+  });
+
+  if (runResult.aborted) {
+    console.error(`Aborted by ${runResult.signal}`);
+    process.exitCode = runResult.exitCode;
+    return;
   }
 
   // Note: Signing by the task creator should be done separately after all validation files are created

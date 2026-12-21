@@ -1,11 +1,11 @@
 import { describe, expect, it } from '@jest/globals';
 import { spawn } from 'child_process';
 import { promises as fs } from 'fs';
-import { X509Certificate } from 'crypto';
 import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { encodeAbiParameters, encodePacked } from 'viem';
+import { createSelfSignedCertificate, writeOttrMintStub } from '@/lib/__tests__/cert-helpers';
 import { startJsonRpcServer, startTestServer } from '@/lib/__tests__/http-helpers';
 import { waitForFile, waitForPidFile, waitForProcessExit } from '@/lib/__tests__/process-helpers';
 
@@ -60,16 +60,14 @@ function buildMinimalStateDiffJson(): string {
   });
 }
 
-async function writeStubOttrEnv(tmpRoot: string): Promise<void> {
-  const bundlePath = path.join(__dirname, 'fixtures/signatures/valid/creator-signature.json');
-  const bundle = JSON.parse(await fs.readFile(bundlePath, 'utf8'));
-  const rawBytes = bundle.verificationMaterial.x509CertificateChain.certificates[0].rawBytes;
-  const certPem = new X509Certificate(new Uint8Array(Buffer.from(rawBytes, 'base64'))).toString();
-  const ottrDir = path.join(tmpRoot, '.ottr');
-  await fs.mkdir(ottrDir, { recursive: true });
-  await fs.mkdir(path.join(tmpRoot, 'bin'), { recursive: true });
-  await fs.writeFile(path.join(ottrDir, 'device-certificate.pem'), certPem);
-  await fs.writeFile(path.join(tmpRoot, 'bin', 'ottr-cli'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+async function writeStubOttrEnv(
+  tmpRoot: string,
+  options: { sanUri?: string; argsCaptureFile?: string } = {}
+): Promise<void> {
+  const { certPem, keyPem } = createSelfSignedCertificate({
+    sanUri: options.sanUri ?? 'user:///test.creator@coinbase.com',
+  });
+  await writeOttrMintStub(tmpRoot, { certPem, keyPem, argsFile: options.argsCaptureFile });
 }
 
 async function setupDepositFixture(
@@ -709,5 +707,196 @@ describe('genValidationFile L2 gas estimation CLI', () => {
       await l2Rpc.close();
       await fs.rm(tmpRoot, { recursive: true, force: true });
     }
+  });
+});
+
+describe('genValidationFile ottr-cli invocation', () => {
+  async function withOttrFixture<T>(
+    prefix: string,
+    fn: (ctx: {
+      tmpRoot: string;
+      outFile: string;
+      spawnCli: (options?: { extraArgs?: string[]; detached?: boolean }) => {
+        child: ReturnType<typeof spawn>;
+        done: Promise<{
+          exit: { code: number | null; signal: NodeJS.Signals | null };
+          stdout: string;
+          stderr: string;
+        }>;
+      };
+    }) => Promise<T>
+  ): Promise<T> {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+    const outFile = path.join(tmpRoot, 'out.json');
+    const { workdir, shimPath } = await setupDepositFixture(tmpRoot);
+    const l1Rpc = await startJsonRpcServer((parsed, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: parsed.id, result: '0x1' }));
+    });
+
+    const spawnCli = (options: { extraArgs?: string[]; detached?: boolean } = {}) => {
+      const child = spawn(
+        'node',
+        [
+          '--import',
+          'tsx',
+          GEN_VALIDATION_SCRIPT,
+          '--rpc-url',
+          l1Rpc.url,
+          '--workdir',
+          workdir,
+          '--forge-cmd',
+          'forge script Test',
+          '--out',
+          outFile,
+          ...(options.extraArgs ?? []),
+        ],
+        {
+          detached: options.detached ?? false,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          env: { ...process.env, PATH: shimPath, HOME: tmpRoot },
+        }
+      );
+      let stdout = '';
+      let stderr = '';
+      child.stdout.setEncoding('utf8');
+      child.stderr.setEncoding('utf8');
+      child.stdout.on('data', (chunk: string) => {
+        stdout += chunk;
+      });
+      child.stderr.on('data', (chunk: string) => {
+        stderr += chunk;
+      });
+      const done = new Promise<{
+        exit: { code: number | null; signal: NodeJS.Signals | null };
+        stdout: string;
+        stderr: string;
+      }>(resolve => {
+        child.once('close', (code, signal) => resolve({ exit: { code, signal }, stdout, stderr }));
+      });
+      return { child, done };
+    };
+
+    try {
+      return await fn({ tmpRoot, outFile, spawnCli });
+    } finally {
+      await l1Rpc.close();
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  }
+
+  it('stages ottr-cli outputs under ~/.ottr, installs cert/key, and writes taskCreator commonName', async () => {
+    await withOttrFixture('gen-val-ottr-args-', async ({ tmpRoot, outFile, spawnCli }) => {
+      const argsCaptureFile = path.join(tmpRoot, 'ottr-args.json');
+      const ottrDir = path.join(tmpRoot, '.ottr');
+      await writeStubOttrEnv(tmpRoot, {
+        sanUri: 'user:///fresh.creator@coinbase.com',
+        argsCaptureFile,
+      });
+
+      const { exit } = await spawnCli().done;
+
+      expect(exit).toEqual({ code: 0, signal: null });
+      const capturedArgs = JSON.parse(await fs.readFile(argsCaptureFile, 'utf8')) as string[];
+      const certIdx = capturedArgs.indexOf('--certificate-path');
+      const keyIdx = capturedArgs.indexOf('--private-key-path');
+      const stagedCertPath = capturedArgs[certIdx + 1];
+      const stagedKeyPath = capturedArgs[keyIdx + 1];
+      expect(path.dirname(stagedCertPath)).toBe(path.dirname(stagedKeyPath));
+      expect(path.dirname(path.dirname(stagedCertPath))).toBe(ottrDir);
+      expect(path.basename(path.dirname(stagedCertPath))).toMatch(/^\.tmp-/);
+      expect(capturedArgs).toEqual([
+        'generate',
+        'device-certificate',
+        '--environment',
+        'production',
+        '--region',
+        'us-east-1',
+        '--extended-key-usage=CodeSigningCertificate',
+        '--certificate-path',
+        stagedCertPath,
+        '--private-key-path',
+        stagedKeyPath,
+      ]);
+      expect((await fs.readdir(ottrDir)).sort()).toEqual([
+        'device-certificate-key.pem',
+        'device-certificate.pem',
+      ]);
+      const written = JSON.parse(await fs.readFile(outFile, 'utf8'));
+      expect(written.taskOriginConfig.taskCreator.commonName).toBe('fresh.creator@coinbase.com');
+    });
+  });
+
+  it('aborts an in-flight ottr-cli run on SIGTERM and exits 143 without writing output', async () => {
+    await withOttrFixture('gen-val-ottr-sigterm-', async ({ tmpRoot, outFile, spawnCli }) => {
+      const pidFile = path.join(tmpRoot, 'ottr.pid');
+      await fs.writeFile(
+        path.join(tmpRoot, 'bin', 'ottr-cli'),
+        `#!/bin/sh\necho $$ > "${pidFile}.tmp" && mv "${pidFile}.tmp" "${pidFile}"\nexec sleep 60\n`,
+        { mode: 0o755 }
+      );
+
+      const { child, done } = spawnCli();
+      let ottrPid: number | undefined;
+      try {
+        ottrPid = await waitForPidFile(pidFile, 15_000);
+        child.kill('SIGTERM');
+        const { exit, stderr } = await done;
+
+        expect(exit).toEqual({ code: 128 + os.constants.signals.SIGTERM, signal: null });
+        expect(stderr).toContain('Aborted by SIGTERM');
+        await expect(waitForProcessExit(ottrPid, 5_000)).resolves.toBe(true);
+        await expect(fs.access(outFile)).rejects.toThrow();
+      } finally {
+        if (ottrPid) {
+          try {
+            process.kill(ottrPid, 'SIGKILL');
+          } catch {
+            // Already terminated.
+          }
+        }
+        child.kill('SIGKILL');
+      }
+    });
+  });
+
+  it('aborts cleanly on foreground process-group SIGINT and exits 130 without writing output', async () => {
+    await withOttrFixture('gen-val-ottr-sigint-', async ({ tmpRoot, outFile, spawnCli }) => {
+      const pidFile = path.join(tmpRoot, 'ottr.pid');
+      await fs.writeFile(
+        path.join(tmpRoot, 'bin', 'ottr-cli'),
+        `#!/bin/sh\necho $$ > "${pidFile}.tmp" && mv "${pidFile}.tmp" "${pidFile}"\nexec sleep 60\n`,
+        { mode: 0o755 }
+      );
+
+      const { child, done } = spawnCli({ detached: true });
+      let ottrPid: number | undefined;
+      try {
+        ottrPid = await waitForPidFile(pidFile, 15_000);
+        process.kill(-child.pid!, 'SIGINT');
+        const { exit, stderr } = await done;
+
+        expect(exit).toEqual({ code: 128 + os.constants.signals.SIGINT, signal: null });
+        expect(stderr).toContain('Aborted by SIGINT');
+        expect(stderr).not.toContain('Device certificate generation terminated by signal');
+        await expect(waitForProcessExit(ottrPid, 5_000)).resolves.toBe(true);
+        await expect(fs.access(outFile)).rejects.toThrow();
+      } finally {
+        if (ottrPid) {
+          try {
+            process.kill(ottrPid, 'SIGKILL');
+          } catch {
+            // Already terminated.
+          }
+        }
+        if (child.pid) {
+          try {
+            process.kill(-child.pid, 'SIGKILL');
+          } catch {
+            // Already terminated.
+          }
+        }
+      }
+    });
   });
 });

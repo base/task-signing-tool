@@ -16,3 +16,12 @@ export function isAbortError(err: unknown): boolean {
   }
   return false;
 }
+
+export function throwIfAborted(signal?: AbortSignal, message = 'Operation was aborted.'): void {
+  if (signal?.aborted) {
+    throw createAbortError(
+      message,
+      signal.reason !== undefined ? { cause: signal.reason } : undefined
+    );
+  }
+}

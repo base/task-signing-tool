@@ -2,15 +2,16 @@ import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { parseArgs } from 'node:util';
-import { quote as shellQuote } from 'shell-quote';
-import { spawn as spawnProcess } from 'child_process';
-import { promises as fs } from 'fs';
+import { promises as fs, realpathSync } from 'fs';
 import { X509Certificate, createSign, createHash, createPrivateKey } from 'crypto';
 import { MessageSignatureBundleBuilder, TSAWitness } from '@sigstore/sign';
 import type { Signer, Signature } from '@sigstore/sign';
 import { bundleToJSON } from '@sigstore/bundle';
 import { pem as pemUtils } from '@sigstore/core';
 import { HashAlgorithm } from '@sigstore/protobuf-specs';
+import { isAbortError, throwIfAborted } from '@/lib/abort';
+import { runWithShutdownSignals } from '@/lib/shutdown-signals';
+import { runInteractiveCommand } from '@/lib/subprocess';
 import {
   buildAndValidateSignature,
   buildDeterministicTarballBuffer,
@@ -24,10 +25,18 @@ import type { TaskOriginRole } from '@/lib/types';
 
 const TSA_BASE_URL = 'https://timestamp.sigstore.dev';
 const TSA_TIMESTAMP_PATH = '/api/v1/timestamp';
+const TSA_TIMEOUT_MS = 30_000;
 
-const CERT_PATH = path.join(os.homedir(), '.ottr');
 const DEVICE_CERT = 'device-certificate.pem';
 const DEVICE_CERT_KEY = 'device-certificate-key.pem';
+
+function getDefaultDeviceCertPaths(): { certPath: string; keyPath: string } {
+  const certDir = path.join(os.homedir(), '.ottr');
+  return {
+    certPath: path.join(certDir, DEVICE_CERT),
+    keyPath: path.join(certDir, DEVICE_CERT_KEY),
+  };
+}
 
 const ECDSA_CURVE_TO_HASH: Record<
   string,
@@ -71,23 +80,6 @@ function printUsage(): void {
   console.log(msg);
 }
 
-export function spawn(command: string): Promise<number | null> {
-  return new Promise((resolve, reject) => {
-    // Execute through shell to support aliases and shell commands
-    // The command must be properly escaped using shellQuote before calling this function
-    const child = spawnProcess(command, {
-      stdio: 'inherit',
-      shell: true,
-    });
-    child.on('error', error => {
-      reject(new Error(`Failed to execute command: ${error.message}`));
-    });
-    child.on('close', code => {
-      resolve(code);
-    });
-  });
-}
-
 /**
  * Extracts the SAN URI from an X.509 certificate, e.g.
  * user:///email@coinbase.com or ldap:///base-facilitators.
@@ -106,17 +98,37 @@ function parseURIFromCertificate(cert: X509Certificate): string {
   return uriMatch[1];
 }
 
-export function parseIdentityFromCertificate(cert: X509Certificate): string {
-  return parseURIFromCertificate(cert).replace(/^(?:user|ldap):\/\/\//, '');
+/**
+ * Extracts the identity from a certificate SAN URI, verifies it uses the expected scheme
+ * for the role (`user:///` for task creators, `ldap:///` for facilitators), and for
+ * facilitator roles verifies it matches the expected LDAP group.
+ */
+export function parseIdentityForRole(cert: X509Certificate, role: TaskOriginRole): string {
+  const uri = parseURIFromCertificate(cert);
+  const expectedPrefix = getURIPrefix(role);
+  if (!uri.startsWith(expectedPrefix)) {
+    throw new Error(
+      `Certificate URI "${uri}" does not use the expected "${expectedPrefix}" scheme for Task Origin Role "${role}".`
+    );
+  }
+  const identity = uri.slice(expectedPrefix.length);
+  if (role !== 'taskCreator') {
+    const expectedGroup = TASK_ORIGIN_COMMON_NAMES[role];
+    if (identity !== expectedGroup) {
+      throw new Error(
+        `Certificate identity "${identity}" does not match expected group "${expectedGroup}" for Task Origin Role "${role}".`
+      );
+    }
+  }
+  return identity;
 }
 
-export async function generateDeviceCertificate(
-  facilitator: FacilitatorType | undefined
-): Promise<{ certPath: string; keyPath: string; identity: string }> {
-  console.log('🔐 Generating device certificate...');
-
-  const certCommand = [
-    'ottr-cli',
+function buildDeviceCertificateArgs(
+  facilitator: FacilitatorType | undefined,
+  certPath: string,
+  keyPath: string
+): string[] {
+  const args = [
     'generate',
     'device-certificate',
     '--environment',
@@ -125,33 +137,65 @@ export async function generateDeviceCertificate(
     'us-east-1',
     '--extended-key-usage=CodeSigningCertificate',
     '--certificate-path',
-    DEVICE_CERT,
+    certPath,
     '--private-key-path',
-    DEVICE_CERT_KEY,
+    keyPath,
   ];
 
-  // Add group flag for facilitators
   if (facilitator) {
-    certCommand.push('--requested-sso-groups', facilitatorToGroup(facilitator));
+    args.push('--requested-sso-groups', facilitatorToGroup(facilitator));
   }
 
-  const command = shellQuote(certCommand);
-  const code = await spawn(command);
-  if (code !== 0) {
-    throw new Error(`Device certificate generation failed with exit code ${code}`);
+  return args;
+}
+
+export async function generateDeviceCertificate(
+  facilitator: FacilitatorType | undefined,
+  options?: { signal?: AbortSignal }
+): Promise<{ certPath: string; keyPath: string; identity: string }> {
+  throwIfAborted(options?.signal, 'Device certificate generation was aborted.');
+  console.log('🔐 Generating device certificate...');
+
+  const { certPath, keyPath } = getDefaultDeviceCertPaths();
+  const certDir = path.dirname(certPath);
+  await fs.mkdir(certDir, { recursive: true, mode: 0o700 });
+  const stagingDir = await fs.mkdtemp(path.join(certDir, '.tmp-'));
+  const stagedCertPath = path.join(stagingDir, DEVICE_CERT);
+  const stagedKeyPath = path.join(stagingDir, DEVICE_CERT_KEY);
+
+  try {
+    const args = buildDeviceCertificateArgs(facilitator, stagedCertPath, stagedKeyPath);
+    const { code, signal } = await runInteractiveCommand({
+      command: 'ottr-cli',
+      args,
+      signal: options?.signal,
+    });
+    if (signal !== null) {
+      throw new Error(`Device certificate generation terminated by signal ${signal}`);
+    }
+    if (code !== 0) {
+      throw new Error(`Device certificate generation failed with exit code ${code}`);
+    }
+
+    // Identity returned from function must exclude user:/// scheme as the
+    // existing verification logic for the Base Task Signer Tool UI uses
+    // the raw email address within the `taskOriginConfig` JSON block.
+    const role = facilitatorToRole(facilitator);
+    const [certPem] = await Promise.all([
+      fs.readFile(stagedCertPath, { encoding: 'utf8', signal: options?.signal }),
+      fs.access(stagedKeyPath),
+    ]);
+    const identity = parseIdentityForRole(new X509Certificate(certPem), role);
+
+    throwIfAborted(options?.signal, 'Device certificate generation was aborted.');
+    await fs.rename(stagedCertPath, certPath);
+    await fs.rename(stagedKeyPath, keyPath);
+    console.log(`  Identity: ${identity}`);
+
+    return { certPath, keyPath, identity };
+  } finally {
+    await fs.rm(stagingDir, { recursive: true, force: true });
   }
-
-  const certPath = path.join(CERT_PATH, DEVICE_CERT);
-  const keyPath = path.join(CERT_PATH, DEVICE_CERT_KEY);
-
-  // Identity returned from function must exclude user:/// scheme as the
-  // existing verification logic for the Base Task Signer Tool UI uses
-  // the raw email address within the `taskOriginConfig` JSON block.
-  const certificate = new X509Certificate(await fs.readFile(certPath, 'utf8'));
-  const identity = parseIdentityFromCertificate(certificate);
-  console.log(`  Identity: ${identity}`);
-
-  return { certPath, keyPath, identity };
 }
 
 const BEGIN_CERTIFICATE_PEM = '-----BEGIN CERTIFICATE-----';
@@ -219,8 +263,12 @@ export async function signTaskWithCert(
   signatureDir: string,
   certPath: string,
   keyPath: string,
-  role: TaskOriginRole
+  role: TaskOriginRole,
+  options?: { signal?: AbortSignal }
 ): Promise<string | undefined> {
+  const signal = options?.signal;
+  throwIfAborted(signal, 'Task signing was aborted.');
+
   console.log('🔏 Signing task...');
   console.log(`  Task folder: ${taskFolderPath}`);
 
@@ -229,8 +277,9 @@ export async function signTaskWithCert(
 
   const tarball = await buildDeterministicTarballBuffer(taskFolderPath);
 
-  const keyPem = await fs.readFile(keyPath, 'utf8');
-  const certificateChainPem = await fs.readFile(certPath, 'utf8');
+  throwIfAborted(signal, 'Task signing was aborted.');
+  const keyPem = await fs.readFile(keyPath, { encoding: 'utf8', signal });
+  const certificateChainPem = await fs.readFile(certPath, { encoding: 'utf8', signal });
 
   const certificateChain = parseCertificateChainPEM(certificateChainPem);
   if (certificateChain.length === 0) {
@@ -243,10 +292,17 @@ export async function signTaskWithCert(
   const { nodeDigest, sigstoreAlgorithm } = resolveSignatureHash(keyPem);
   const bundler = new MessageSignatureBundleBuilder({
     signer: new DeviceCertificateSigner(keyPem, pemUtils.fromDER(certificateChain[0]), nodeDigest),
-    witnesses: [new TSAWitness({ tsaBaseURL: TSA_BASE_URL })],
+    witnesses: [new TSAWitness({ tsaBaseURL: TSA_BASE_URL, timeout: TSA_TIMEOUT_MS })],
   });
 
-  const bundle = await bundler.create({ data: tarball });
+  let bundle;
+  try {
+    bundle = await bundler.create({ data: tarball });
+  } catch (error) {
+    throwIfAborted(signal, 'Task signing was aborted.');
+    throw error;
+  }
+  throwIfAborted(signal, 'Task signing was aborted.');
 
   if (bundle.content.$case === 'messageSignature') {
     bundle.content.messageSignature.messageDigest = {
@@ -262,7 +318,7 @@ export async function signTaskWithCert(
   }
 
   const bundleJson = bundleToJSON(bundle);
-  await fs.writeFile(signatureFileOut, JSON.stringify(bundleJson, null, 2));
+  await fs.writeFile(signatureFileOut, JSON.stringify(bundleJson, null, 2), { signal });
 
   console.log(`  Signature: ${signatureFileOut}`);
   return signatureFileOut;
@@ -280,24 +336,6 @@ export function facilitatorToGroup(facilitator: FacilitatorType): string {
 }
 
 /**
- * Asserts that the certificate URI uses the scheme expected for the role
- * user:/// for Task Creators and ldap:/// for Facilitators.
- */
-export async function assertURIPrefix(
-  certificatePath: string,
-  role: TaskOriginRole
-): Promise<void> {
-  const certificate = new X509Certificate(await fs.readFile(certificatePath, 'utf8'));
-  const uri = parseURIFromCertificate(certificate);
-  const expectedPrefix = getURIPrefix(role);
-  if (!uri.startsWith(expectedPrefix)) {
-    throw new Error(
-      `Certificate URI "${uri}" does not use the expected "${expectedPrefix}" scheme for Task Origin Role "${role}".`
-    );
-  }
-}
-
-/**
  * Signs a task folder and returns the signature file path.
  * This generates a new device certificate and then signs.
  * Returns undefined if the signing fails.
@@ -305,7 +343,8 @@ export async function assertURIPrefix(
 export async function signTask(
   taskFolderPath: string,
   signatureDir: string,
-  facilitator: FacilitatorType | undefined
+  facilitator: FacilitatorType | undefined,
+  options?: { signal?: AbortSignal }
 ): Promise<string | undefined> {
   const role = facilitatorToRole(facilitator);
 
@@ -317,10 +356,16 @@ export async function signTask(
   }
 
   try {
-    const { certPath, keyPath } = await generateDeviceCertificate(facilitator);
-    await assertURIPrefix(certPath, role);
-    return await signTaskWithCert(taskFolderPath, signatureDir, certPath, keyPath, role);
+    const { certPath, keyPath } = await generateDeviceCertificate(facilitator, {
+      signal: options?.signal,
+    });
+    return await signTaskWithCert(taskFolderPath, signatureDir, certPath, keyPath, role, {
+      signal: options?.signal,
+    });
   } catch (error) {
+    if (isAbortError(error)) {
+      throw error;
+    }
     console.error(`  Error: ${error instanceof Error ? error.message : error}`);
     return undefined;
   }
@@ -558,8 +603,15 @@ async function main() {
         ? path.resolve(process.cwd(), signaturePath)
         : taskFolderPath;
 
-      const signatureFile = await signTask(taskFolderPath, signatureDir, facilitator);
-      if (!signatureFile) {
+      const signResult = await runWithShutdownSignals(signal =>
+        signTask(taskFolderPath, signatureDir, facilitator, { signal })
+      );
+      if (signResult.aborted) {
+        console.error(`Aborted by ${signResult.signal}`);
+        process.exitCode = signResult.exitCode;
+        return;
+      }
+      if (!signResult.value) {
         process.exitCode = 1;
       }
       break;
@@ -612,8 +664,19 @@ async function main() {
   }
 }
 
+function resolveRealPath(targetPath: string): string {
+  try {
+    return realpathSync(targetPath);
+  } catch {
+    return path.resolve(targetPath);
+  }
+}
+
 // Only run main() when this script is executed directly, not when imported
-if (process.argv[1] === fileURLToPath(import.meta.url)) {
+if (
+  process.argv[1] &&
+  resolveRealPath(process.argv[1]) === resolveRealPath(fileURLToPath(import.meta.url))
+) {
   main().catch(err => {
     console.error(err);
     process.exitCode = 1;
