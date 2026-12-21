@@ -251,6 +251,7 @@ Flags:
 - `--forge-cmd, -f`: Full forge command to execute (quoted as a single string)
 - `--ledger-id, -l` (optional): Ledger account index to use in the validation JSON (defaults to 0)
 - `--out, -o` (optional): Output file for the resulting JSON (defaults to stdout)
+- `--creator-email <email>` (optional): Task creator email for `taskOriginConfig.taskCreator.commonName` (must match the certificate SAN casing; skips local `~/.ottr/device-certificate.pem` lookup and `ottr-cli` minting)
 - `--estimate-l2-gas` (optional): Enable L2 gas estimation (only use for depositTransaction calls)
 - `--l2-rpc-url <url>` (optional): L2 RPC URL for gas estimation (required when using `--estimate-l2-gas`)
 - `--l2-gas-buffer <percent>` (optional): Buffer percentage to add to estimated L2 gas (defaults to 20, range: 0-100)

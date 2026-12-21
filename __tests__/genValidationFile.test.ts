@@ -336,7 +336,7 @@ describe('genValidationFile CLI signal handling', () => {
 });
 
 describe('genValidationFile L2 gas estimation CLI', () => {
-  it('fails fast on invalid RPC URLs, --l2-gas-buffer, or --ledger-id without running forge', async () => {
+  it('fails fast on invalid RPC URLs, --l2-gas-buffer, --ledger-id, or --creator-email without running forge', async () => {
     const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'gen-val-l2-flags-'));
     const workdir = path.join(tmpRoot, 'evm');
     const forgeRanFile = path.join(tmpRoot, 'forge.ran');
@@ -373,7 +373,16 @@ describe('genValidationFile L2 gas estimation CLI', () => {
     };
 
     try {
-      const [badL1, badL2, badBuffer, badLedger, unsafeLedger] = await Promise.all([
+      const [
+        badL1,
+        badL2,
+        badBuffer,
+        badLedger,
+        unsafeLedger,
+        badEmail,
+        malformedEmail,
+        emptyEmail,
+      ] = await Promise.all([
         runCli(['--rpc-url', 'not-a-url-secret']),
         runCli([
           '--rpc-url',
@@ -393,6 +402,9 @@ describe('genValidationFile L2 gas estimation CLI', () => {
         ]),
         runCli(['--rpc-url', 'http://127.0.0.1:8545', '--ledger-id', '0abc']),
         runCli(['--rpc-url', 'http://127.0.0.1:8545', '--ledger-id', '99999999999999999999']),
+        runCli(['--rpc-url', 'http://127.0.0.1:8545', '--creator-email', 'not-an-email-secret']),
+        runCli(['--rpc-url', 'http://127.0.0.1:8545', '--creator-email', 'a@b..c']),
+        runCli(['--rpc-url', 'http://127.0.0.1:8545', '--creator-email', '   ']),
       ]);
 
       expect(badL1.exit.code).toBe(1);
@@ -410,6 +422,16 @@ describe('genValidationFile L2 gas estimation CLI', () => {
 
       expect(unsafeLedger.exit.code).toBe(1);
       expect(unsafeLedger.stderr).toContain('--ledger-id must be a non-negative integer');
+
+      expect(badEmail.exit.code).toBe(1);
+      expect(badEmail.stderr).toContain('Invalid --creator-email value');
+      expect(badEmail.stderr).not.toContain('secret');
+
+      expect(malformedEmail.exit.code).toBe(1);
+      expect(malformedEmail.stderr).toContain('Invalid --creator-email value');
+
+      expect(emptyEmail.exit.code).toBe(1);
+      expect(emptyEmail.stderr).toContain('Invalid --creator-email value');
 
       await expect(fs.access(forgeRanFile)).rejects.toThrow();
     } finally {
@@ -784,6 +806,76 @@ describe('genValidationFile ottr-cli invocation', () => {
       await fs.rm(tmpRoot, { recursive: true, force: true });
     }
   }
+
+  it('prefers trimmed --creator-email with exact casing over a valid local cert and skips ottr-cli', async () => {
+    await withOttrFixture('gen-val-creator-email-', async ({ tmpRoot, outFile, spawnCli }) => {
+      const ottrRanFile = path.join(tmpRoot, 'ottr.ran');
+      const ottrDir = path.join(tmpRoot, '.ottr');
+      await fs.mkdir(ottrDir, { recursive: true });
+      await fs.writeFile(
+        path.join(ottrDir, 'device-certificate.pem'),
+        createSelfSignedCertificate({ sanUri: 'user:///local.creator@coinbase.com' }).certPem
+      );
+      await fs.writeFile(
+        path.join(tmpRoot, 'bin', 'ottr-cli'),
+        `#!/bin/sh\n: > "${ottrRanFile}"\nexit 1\n`,
+        { mode: 0o755 }
+      );
+
+      const { exit } = await spawnCli({
+        extraArgs: ['--creator-email', '  Alice@Coinbase.com  '],
+      }).done;
+
+      expect(exit).toEqual({ code: 0, signal: null });
+      await expect(fs.access(ottrRanFile)).rejects.toThrow();
+      const written = JSON.parse(await fs.readFile(outFile, 'utf8'));
+      expect(written.taskOriginConfig.taskCreator.commonName).toBe('Alice@Coinbase.com');
+    });
+  });
+
+  it('reuses an unexpired local user:/// device certificate without calling ottr-cli', async () => {
+    await withOttrFixture('gen-val-local-cert-', async ({ tmpRoot, outFile, spawnCli }) => {
+      const ottrRanFile = path.join(tmpRoot, 'ottr.ran');
+      const ottrDir = path.join(tmpRoot, '.ottr');
+      await fs.mkdir(ottrDir, { recursive: true });
+      await fs.writeFile(
+        path.join(ottrDir, 'device-certificate.pem'),
+        createSelfSignedCertificate({ sanUri: 'user:///local.creator@coinbase.com' }).certPem
+      );
+      await fs.writeFile(
+        path.join(tmpRoot, 'bin', 'ottr-cli'),
+        `#!/bin/sh\n: > "${ottrRanFile}"\nexit 1\n`,
+        { mode: 0o755 }
+      );
+
+      const { exit } = await spawnCli().done;
+
+      expect(exit).toEqual({ code: 0, signal: null });
+      await expect(fs.access(ottrRanFile)).rejects.toThrow();
+      const written = JSON.parse(await fs.readFile(outFile, 'utf8'));
+      expect(written.taskOriginConfig.taskCreator.commonName).toBe('local.creator@coinbase.com');
+    });
+  });
+
+  it('falls back to ottr-cli when local cert is a facilitator cert', async () => {
+    await withOttrFixture('gen-val-fallback-ottr-', async ({ tmpRoot, outFile, spawnCli }) => {
+      const ottrDir = path.join(tmpRoot, '.ottr');
+      await fs.mkdir(ottrDir, { recursive: true });
+      await fs.writeFile(
+        path.join(ottrDir, 'device-certificate.pem'),
+        createSelfSignedCertificate({ sanUri: 'ldap:///base-facilitators' }).certPem
+      );
+      await writeStubOttrEnv(tmpRoot, { sanUri: 'user:///fresh.creator@coinbase.com' });
+
+      const { exit, stdout } = await spawnCli().done;
+
+      expect(exit).toEqual({ code: 0, signal: null });
+      expect(stdout).toContain('Skipping local device certificate');
+      expect(stdout).toContain('not a user:/// task creator certificate');
+      const written = JSON.parse(await fs.readFile(outFile, 'utf8'));
+      expect(written.taskOriginConfig.taskCreator.commonName).toBe('fresh.creator@coinbase.com');
+    });
+  });
 
   it('stages ottr-cli outputs under ~/.ottr, installs cert/key, and writes taskCreator commonName', async () => {
     await withOttrFixture('gen-val-ottr-args-', async ({ tmpRoot, outFile, spawnCli }) => {
