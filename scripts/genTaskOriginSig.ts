@@ -149,6 +149,73 @@ function buildDeviceCertificateArgs(
   return args;
 }
 
+export type LocalTaskCreatorIdentityResult =
+  | { status: 'valid'; certPath: string; identity: string }
+  | { status: 'missing'; certPath: string }
+  | { status: 'skipped'; certPath: string; reason: string };
+
+// OTTR issues device certificates without backdating notBefore; tolerate up to 60s of local clock lag.
+const LOCAL_CERT_NOT_BEFORE_SKEW_MS = 60_000;
+
+/**
+ * Reads the task creator email (`user:///` SAN URI) from an existing, unexpired
+ * local device certificate. Intended only for populating `taskCreator.commonName`
+ * metadata; does not validate the private key, certificate chain, or issuing CA.
+ */
+export async function readLocalTaskCreatorIdentity(
+  certPath: string = getDefaultDeviceCertPaths().certPath,
+  options?: { now?: Date; signal?: AbortSignal }
+): Promise<LocalTaskCreatorIdentityResult> {
+  const signal = options?.signal;
+  throwIfAborted(signal, 'Local device certificate lookup was aborted.');
+  const nowMs = (options?.now ?? new Date()).getTime();
+  if (Number.isNaN(nowMs)) {
+    throw new RangeError('Invalid now date');
+  }
+
+  let pem: string;
+  try {
+    pem = await fs.readFile(certPath, { encoding: 'utf8', signal });
+  } catch (error) {
+    if (isAbortError(error)) {
+      throw error;
+    }
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
+      return { status: 'missing', certPath };
+    }
+    return { status: 'skipped', certPath, reason: 'file could not be read' };
+  }
+
+  let certificate: X509Certificate;
+  try {
+    certificate = new X509Certificate(pem);
+  } catch {
+    return { status: 'skipped', certPath, reason: 'malformed certificate' };
+  }
+
+  const validFromMs = Date.parse(certificate.validFrom);
+  const validToMs = Date.parse(certificate.validTo);
+  if (Number.isNaN(validFromMs) || Number.isNaN(validToMs)) {
+    return { status: 'skipped', certPath, reason: 'invalid certificate validity dates' };
+  }
+  if (nowMs + LOCAL_CERT_NOT_BEFORE_SKEW_MS < validFromMs) {
+    return { status: 'skipped', certPath, reason: 'certificate is not yet valid' };
+  }
+  if (nowMs >= validToMs) {
+    return { status: 'skipped', certPath, reason: 'certificate is expired' };
+  }
+
+  try {
+    return {
+      status: 'valid',
+      certPath,
+      identity: parseIdentityForRole(certificate, 'taskCreator'),
+    };
+  } catch {
+    return { status: 'skipped', certPath, reason: 'not a user:/// task creator certificate' };
+  }
+}
+
 export async function generateDeviceCertificate(
   facilitator: FacilitatorType | undefined,
   options?: { signal?: AbortSignal }
