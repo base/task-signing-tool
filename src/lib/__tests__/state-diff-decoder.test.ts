@@ -1,0 +1,765 @@
+import { describe, expect, it } from '@jest/globals';
+import { type Address, encodeAbiParameters, type Hex, parseAbiParameters } from 'viem';
+import { hashSafeTxTypedData } from '../safe-typed-data';
+import {
+  decodeStateDiffFile,
+  resolveContractsConfig,
+  type ResolvedContractsConfig,
+} from '../state-diff-decoder';
+
+const slot = (n: number): Hex => `0x${n.toString(16).padStart(64, '0')}` as Hex;
+
+const offsetSlot = (base: Hex, i: number): Hex =>
+  `0x${(BigInt(base) + BigInt(i)).toString(16).padStart(64, '0')}` as Hex;
+
+const slotCfg = (
+  summary: string,
+  extra: {
+    overrideMeaning?: string;
+    allowDifference?: boolean;
+    allowOverrideDifference?: boolean;
+    elements?: {
+      label: string;
+      summary: string;
+      maxSlots: number;
+      perSlot?: number;
+      allowDifference?: boolean;
+    };
+  } = {}
+) => ({
+  summary,
+  overrideMeaning: '',
+  allowDifference: false,
+  allowOverrideDifference: false,
+  ...extra,
+});
+
+const OVERRIDES_ABI = parseAbiParameters(
+  '(address from, address to, bytes data, (address contractAddress, (bytes32 key, bytes32 value)[] overrides)[] stateOverrides)'
+);
+const STATE_DIFF_ABI = parseAbiParameters(
+  '((uint256 forkId, uint256 chainId) chainInfo, uint8 kind, address account, address accessor, bool initialized, uint256 oldBalance, uint256 newBalance, bytes deployedCode, uint256 value, bytes data, bool reverted, (address account, bytes32 slot, bool isWrite, bytes32 previousValue, bytes32 newValue, bool reverted)[] storageAccesses, uint64 depth, uint64 oldNonce, uint64 newNonce)[]'
+);
+const PREIMAGES_ABI = parseAbiParameters('(bytes32 slot, bytes32 parent, bytes32 key)[]');
+const SAFE_TX_ABI = parseAbiParameters(
+  '(address to, uint256 value, bytes data, uint8 operation, uint256 safeTxGas, uint256 baseGas, uint256 gasPrice, address gasToken, address refundReceiver, uint256 nonce)'
+);
+
+const ZERO_ADDR: Address = '0x0000000000000000000000000000000000000000';
+const SAFE_ADDR: Address = '0x00000000000000000000000000000000000000aa';
+const CHECKSUM_SAFE = '0x00000000000000000000000000000000000000AA';
+const PROTOCOL_ADDR: Address = '0x0000000000000000000000000000000000000001';
+const OTHER_ADDR: Address = '0x0000000000000000000000000000000000000002';
+
+const APPROVED_HASHES_SLOT = slot(8);
+// Verified against the Cobalt upgrade validation file for Zeronet: `cast keccak` of
+// `abi.encode(uint256(1))` and `abi.encode(uint256(2))`.
+const TIMESTAMPS_BASE: Hex = '0xb10e2d527612073b26eecdfd717e6a320cf44b4afac2b0732d9fcbe2b7fa0cf6';
+const SCHEDULE_ID_BASE: Hex = '0x405787fa12a823e0f2b7631cc41b3ba8828b3321ca811111fa75cd3aa3bb5ace';
+// From the Cobalt base-signer validation file:
+// keccak256(abi.encode(0x2c1475476B586d66a85bC65A5aB396BBbAa4f3aD, uint256(8))).
+const COBALT_SENDER: Address = '0x2c1475476B586d66a85bC65A5aB396BBbAa4f3aD';
+const COBALT_INTERMEDIATE_APPROVAL_SLOT: Hex =
+  '0x960f4db936d2c46564d4489ec93daed037344f5653edc02f872d6d03a8e6fb9d';
+
+const DEFAULT_DATA_TO_SIGN = `0x1901${'a1'.repeat(32)}${'b2'.repeat(32)}`;
+
+type StorageAccessInput = {
+  account: Address;
+  slot: Hex;
+  isWrite: boolean;
+  previousValue: Hex;
+  newValue: Hex;
+  reverted?: boolean;
+};
+
+type AccountAccessInput = {
+  account: Address;
+  kind?: number;
+  oldBalance?: bigint;
+  newBalance?: bigint;
+  reverted?: boolean;
+  storageAccesses?: readonly StorageAccessInput[];
+};
+
+type FixtureInput = {
+  targetSafe?: string;
+  dataToSign?: string;
+  from?: Address;
+  to?: Address;
+  stateOverrides?: readonly {
+    contractAddress: Address;
+    overrides: readonly { key: Hex; value: Hex }[];
+  }[];
+  accesses?: readonly AccountAccessInput[];
+  preimages?: readonly { slot: Hex; parent: Hex; key?: Hex }[];
+  safeTx?: string;
+};
+
+function buildStateDiffPayload(input: FixtureInput = {}) {
+  const overrides = encodeAbiParameters(OVERRIDES_ABI, [
+    {
+      from: input.from ?? SAFE_ADDR,
+      to: input.to ?? OTHER_ADDR,
+      data: '0x1234',
+      stateOverrides: (input.stateOverrides ?? []).map(o => ({
+        contractAddress: o.contractAddress,
+        overrides: [...o.overrides],
+      })),
+    },
+  ]);
+
+  const stateDiff = encodeAbiParameters(STATE_DIFF_ABI, [
+    (input.accesses ?? []).map(a => ({
+      chainInfo: { forkId: BigInt(0), chainId: BigInt(1) },
+      kind: a.kind ?? 0,
+      account: a.account,
+      accessor: OTHER_ADDR,
+      initialized: true,
+      oldBalance: a.oldBalance ?? BigInt(0),
+      newBalance: a.newBalance ?? BigInt(0),
+      deployedCode: '0x' as Hex,
+      value: BigInt(0),
+      data: '0x' as Hex,
+      reverted: a.reverted ?? false,
+      storageAccesses: (a.storageAccesses ?? []).map(s => ({
+        account: s.account,
+        slot: s.slot,
+        isWrite: s.isWrite,
+        previousValue: s.previousValue,
+        newValue: s.newValue,
+        reverted: s.reverted ?? false,
+      })),
+      depth: BigInt(0),
+      oldNonce: BigInt(0),
+      newNonce: BigInt(0),
+    })),
+  ]);
+
+  const preimages = encodeAbiParameters(PREIMAGES_ABI, [
+    (input.preimages ?? []).map(p => ({
+      slot: p.slot,
+      parent: p.parent,
+      key: p.key ?? slot(0),
+    })),
+  ]);
+
+  return {
+    targetSafe: input.targetSafe ?? SAFE_ADDR,
+    dataToSign: input.dataToSign ?? DEFAULT_DATA_TO_SIGN,
+    stateDiff,
+    preimages,
+    overrides,
+    ...(input.safeTx !== undefined ? { safeTx: input.safeTx } : {}),
+  };
+}
+
+function buildTestConfig(): ResolvedContractsConfig {
+  return resolveContractsConfig({
+    contracts: {
+      '1': {
+        [SAFE_ADDR]: {
+          name: 'Proxy Admin Owner - Zeronet',
+          slots: {
+            [slot(5)]: slotCfg('Increments the nonce', { overrideMeaning: 'Overrides nonce' }),
+            [APPROVED_HASHES_SLOT]: slotCfg('Sets an approval for this transaction'),
+          },
+        },
+        [PROTOCOL_ADDR]: {
+          name: 'ProtocolVersions - Zeronet',
+          slots: {
+            [slot(1)]: slotCfg('Updates the number of registered upgrades (_timestamps length).', {
+              elements: {
+                label: '_timestamps',
+                summary: 'L2 activation timestamps for these upgrade ids.',
+                perSlot: 4,
+                maxSlots: 32,
+              },
+            }),
+            [slot(2)]: slotCfg('Updates the length of the schedule commitment hash chain.', {
+              elements: {
+                label: '_upgradeScheduleId',
+                summary: 'schedule commitment hash-chain link.',
+                maxSlots: 128,
+              },
+            }),
+          },
+        },
+      },
+    },
+    storageLayouts: {},
+  });
+}
+
+function decodeFixture(input: FixtureInput, config: ResolvedContractsConfig = buildTestConfig()) {
+  return decodeStateDiffFile(buildStateDiffPayload(input), {
+    cmd: 'forge script Test',
+    ledgerId: 0,
+    rpcUrl: 'https://eth.example',
+    chainId: '1',
+    config,
+  });
+}
+
+describe('contracts.json config resolution', () => {
+  it('resolves the bundled contracts.json when no custom config is passed', () => {
+    const mainnetSafe: Address = '0x9855054731540a48b28990b63dcf4f33d8ae46a1';
+    const decoded = decodeStateDiffFile(
+      buildStateDiffPayload({
+        targetSafe: mainnetSafe,
+        accesses: [
+          {
+            account: mainnetSafe,
+            storageAccesses: [
+              {
+                account: mainnetSafe,
+                slot: slot(5),
+                isWrite: true,
+                previousValue: slot(0),
+                newValue: slot(1),
+              },
+            ],
+          },
+        ],
+      }),
+      {
+        cmd: 'forge script Test',
+        ledgerId: 0,
+        rpcUrl: 'https://eth.example',
+        chainId: '1',
+      }
+    );
+
+    expect(decoded.result.stateChanges[0]).toMatchObject({
+      name: 'CB Coordinator Safe - Mainnet',
+      changes: [{ key: slot(5), description: 'Increments the nonce' }],
+    });
+  });
+
+  it('normalizes uppercase contract addresses and slot keys via storageLayouts references', () => {
+    const upperAddr = '0xAABBCCDDEEFF00112233445566778899AABBCCDD' as Address;
+    const upperSlot = `0x${'AB'.repeat(32)}` as Hex;
+    const config = resolveContractsConfig({
+      contracts: {
+        '1': {
+          [upperAddr]: {
+            name: 'Example',
+            slots: '{{storageLayouts.demo}}',
+          },
+        },
+      },
+      storageLayouts: {
+        demo: {
+          [upperSlot]: slotCfg('Demo slot'),
+        },
+      },
+    });
+
+    const decoded = decodeFixture(
+      {
+        accesses: [
+          {
+            account: upperAddr.toLowerCase() as Address,
+            storageAccesses: [
+              {
+                account: upperAddr.toLowerCase() as Address,
+                slot: upperSlot.toLowerCase() as Hex,
+                isWrite: true,
+                previousValue: slot(0),
+                newValue: slot(1),
+              },
+            ],
+          },
+        ],
+      },
+      config
+    );
+
+    expect(decoded.result.stateChanges[0]).toMatchObject({
+      name: 'Example',
+      changes: [{ description: 'Demo slot' }],
+    });
+  });
+});
+
+describe('decodeStateDiffFile', () => {
+  it('decodes a complete stateDiff.json payload into TaskConfig and SafeTxTypedData', () => {
+    const derivedApprovalSlot: Hex =
+      '0xabc0000000000000000000000000000000000000000000000000000000000000';
+    const safeTxMessage = {
+      to: OTHER_ADDR,
+      value: '0',
+      data: '0x1234',
+      operation: 0 as const,
+      safeTxGas: '0',
+      baseGas: '0',
+      gasPrice: '0',
+      gasToken: ZERO_ADDR,
+      refundReceiver: ZERO_ADDR,
+      nonce: '7',
+    };
+    const { domainHash, messageHash } = hashSafeTxTypedData({
+      domain: { chainId: '1', verifyingContract: CHECKSUM_SAFE },
+      message: safeTxMessage,
+    });
+    const encodedSafeTx = encodeAbiParameters(SAFE_TX_ABI, [
+      {
+        to: OTHER_ADDR,
+        value: BigInt(0),
+        data: '0x1234',
+        operation: 0,
+        safeTxGas: BigInt(0),
+        baseGas: BigInt(0),
+        gasPrice: BigInt(0),
+        gasToken: ZERO_ADDR,
+        refundReceiver: ZERO_ADDR,
+        nonce: BigInt(7),
+      },
+    ]);
+
+    const decoded = decodeStateDiffFile(
+      buildStateDiffPayload({
+        targetSafe: SAFE_ADDR,
+        dataToSign: `0x1901${domainHash.slice(2)}${messageHash.slice(2)}`,
+        stateOverrides: [
+          { contractAddress: SAFE_ADDR, overrides: [{ key: slot(5), value: slot(9) }] },
+        ],
+        accesses: [
+          {
+            account: SAFE_ADDR,
+            oldBalance: BigInt(10),
+            newBalance: BigInt(25),
+            storageAccesses: [
+              {
+                account: SAFE_ADDR,
+                slot: derivedApprovalSlot,
+                isWrite: true,
+                previousValue: slot(0),
+                newValue: slot(1),
+              },
+            ],
+          },
+        ],
+        preimages: [{ slot: derivedApprovalSlot, parent: APPROVED_HASHES_SLOT, key: slot(1) }],
+        safeTx: encodedSafeTx,
+      }),
+      {
+        cmd: 'forge script Test',
+        ledgerId: 3,
+        rpcUrl: 'https://eth.example',
+        chainId: '1',
+        config: buildTestConfig(),
+      }
+    );
+
+    expect(decoded.result.ledgerId).toBe(3);
+    expect(decoded.result.expectedDomainAndMessageHashes).toEqual({
+      address: CHECKSUM_SAFE,
+      domainHash,
+      messageHash,
+    });
+    expect(decoded.result.stateOverrides).toEqual([
+      {
+        name: 'Proxy Admin Owner - Zeronet',
+        address: CHECKSUM_SAFE,
+        overrides: [
+          { key: slot(5), value: slot(9), description: 'Overrides nonce', allowDifference: false },
+        ],
+      },
+    ]);
+    expect(decoded.result.stateChanges).toEqual([
+      {
+        name: 'Proxy Admin Owner - Zeronet',
+        address: CHECKSUM_SAFE,
+        changes: [
+          {
+            key: derivedApprovalSlot,
+            before: slot(0),
+            after: slot(1),
+            description: 'Sets an approval for this transaction',
+            allowDifference: false,
+          },
+        ],
+      },
+    ]);
+    expect(decoded.result.balanceChanges).toEqual([
+      {
+        name: 'Proxy Admin Owner - Zeronet',
+        address: CHECKSUM_SAFE,
+        field: 'ETH Balance (wei)',
+        before: slot(10),
+        after: slot(25),
+        description: 'ETH balance change for this account',
+        allowDifference: false,
+      },
+    ]);
+    expect(decoded.safeTxTypedData).toEqual({
+      domain: { chainId: '1', verifyingContract: CHECKSUM_SAFE },
+      message: safeTxMessage,
+    });
+  });
+
+  it('parses a valid whitespace-padded 0x1901 EIP-712 dataToSign payload', () => {
+    const domain = 'a1'.repeat(32);
+    const message = 'B2'.repeat(32);
+    const decoded = decodeFixture({ dataToSign: `  0x1901${domain}${message}\n` });
+
+    expect(decoded.result.expectedDomainAndMessageHashes).toEqual({
+      address: CHECKSUM_SAFE,
+      domainHash: `0x${domain}`,
+      messageHash: `0x${message}`,
+    });
+  });
+
+  const domain = 'a1'.repeat(32);
+  const message = 'B2'.repeat(32);
+  it.each([
+    ['wrong version byte', `0x1900${domain}${message}`, /0x1901/],
+    ['arbitrary 0x prefix', `0xdead${domain}${message}`, /0x1901/],
+    ['missing 0x1901 prefix', `0x${domain}${message}`, /0x1901/],
+    ['missing 0x', `1901${domain}${message}`, /0x1901/],
+    ['too short', `0x1901${domain}${'b'.repeat(62)}`, /got 126 chars/],
+    ['too long', `0x1901${domain}${message}00`, /got 130 chars/],
+    ['non-hex characters', `0x1901${'g'.repeat(128)}`, /non-hex/],
+    ['embedded whitespace', `0x1901${domain} ${message.slice(1)}`, /non-hex/],
+  ])('rejects malformed dataToSign (%s)', (_label, dataToSign, pattern) => {
+    expect(() => decodeFixture({ dataToSign })).toThrow(pattern);
+  });
+});
+
+describe('storage slot resolution', () => {
+  it('resolves directly declared slots and walks recorded mapping preimages', () => {
+    const derived: Hex = '0xabc0000000000000000000000000000000000000000000000000000000000000';
+    const decoded = decodeFixture({
+      accesses: [
+        {
+          account: SAFE_ADDR,
+          storageAccesses: [
+            {
+              account: SAFE_ADDR,
+              slot: slot(5),
+              isWrite: true,
+              previousValue: slot(0),
+              newValue: slot(1),
+            },
+            {
+              account: SAFE_ADDR,
+              slot: derived,
+              isWrite: true,
+              previousValue: slot(0),
+              newValue: slot(1),
+            },
+          ],
+        },
+      ],
+      preimages: [{ slot: derived, parent: APPROVED_HASHES_SLOT }],
+    });
+
+    const byKey = new Map(decoded.result.stateChanges[0].changes.map(c => [c.key, c]));
+    expect(byKey.get(slot(5))?.description).toBe('Increments the nonce');
+    expect(byKey.get(derived)?.description).toBe('Sets an approval for this transaction');
+  });
+
+  it('derives the nested mapping hop Foundry does not record using simulation addresses', () => {
+    // A Safe's approvedHashes[owner][hash] is two levels deep, so Foundry only records
+    // derived -> keccak256(abi.encode(owner, 8)) and nothing links that intermediate slot to slot 8.
+    const derived: Hex = '0x22d07ae145e29a1354330c3907e8569a367528393f8a5a0438bc67b7b9c15f52';
+    const baseInput: FixtureInput = {
+      accesses: [
+        {
+          account: SAFE_ADDR,
+          storageAccesses: [
+            {
+              account: SAFE_ADDR,
+              slot: derived,
+              isWrite: true,
+              previousValue: slot(0),
+              newValue: slot(1),
+            },
+          ],
+        },
+      ],
+      preimages: [{ slot: derived, parent: COBALT_INTERMEDIATE_APPROVAL_SLOT }],
+    };
+
+    // Without COBALT_SENDER among simulation addresses, falls back to placeholder.
+    expect(decodeFixture(baseInput).result.stateChanges[0].changes[0].description).toBe(
+      '<<Summary>>'
+    );
+
+    // With COBALT_SENDER as `from`, `to`, override address, or diff address, derives the hop to slot 8.
+    expect(
+      decodeFixture({ ...baseInput, from: COBALT_SENDER }).result.stateChanges[0].changes[0]
+        .description
+    ).toBe('Sets an approval for this transaction');
+    expect(
+      decodeFixture({ ...baseInput, to: COBALT_SENDER }).result.stateChanges[0].changes[0]
+        .description
+    ).toBe('Sets an approval for this transaction');
+    expect(
+      decodeFixture({
+        ...baseInput,
+        stateOverrides: [{ contractAddress: COBALT_SENDER, overrides: [] }],
+      }).result.stateChanges[0].changes[0].description
+    ).toBe('Sets an approval for this transaction');
+  });
+
+  it('labels unpacked and packed dynamic array elements and clamps using observed array length', () => {
+    const decoded = decodeFixture({
+      accesses: [
+        {
+          account: PROTOCOL_ADDR,
+          storageAccesses: [
+            // Unchanged read-only length (13 entries packed 4 per slot -> slot 3 holds only index 12)
+            {
+              account: PROTOCOL_ADDR,
+              slot: slot(1),
+              isWrite: false,
+              previousValue: slot(13),
+              newValue: slot(13),
+            },
+            {
+              account: PROTOCOL_ADDR,
+              slot: offsetSlot(TIMESTAMPS_BASE, 1),
+              isWrite: true,
+              previousValue: slot(0),
+              newValue: slot(1),
+            },
+            {
+              account: PROTOCOL_ADDR,
+              slot: offsetSlot(TIMESTAMPS_BASE, 3),
+              isWrite: true,
+              previousValue: slot(0),
+              newValue: slot(1),
+            },
+            {
+              account: PROTOCOL_ADDR,
+              slot: offsetSlot(TIMESTAMPS_BASE, 32),
+              isWrite: true,
+              previousValue: slot(0),
+              newValue: slot(1),
+            },
+            {
+              account: PROTOCOL_ADDR,
+              slot: offsetSlot(SCHEDULE_ID_BASE, 1),
+              isWrite: true,
+              previousValue: slot(0),
+              newValue: slot(1),
+            },
+            {
+              account: PROTOCOL_ADDR,
+              slot: offsetSlot(SCHEDULE_ID_BASE, 13),
+              isWrite: true,
+              previousValue: slot(0),
+              newValue: slot(1),
+            },
+          ],
+        },
+      ],
+    });
+
+    const byKey = new Map(decoded.result.stateChanges[0].changes.map(c => [c.key, c]));
+    expect(byKey.get(offsetSlot(TIMESTAMPS_BASE, 1))?.description).toBe(
+      '_timestamps[4..7]: L2 activation timestamps for these upgrade ids.'
+    );
+    expect(byKey.get(offsetSlot(TIMESTAMPS_BASE, 3))?.description).toBe(
+      '_timestamps[12]: L2 activation timestamps for these upgrade ids.'
+    );
+    // Beyond maxSlots (32)
+    expect(byKey.get(offsetSlot(TIMESTAMPS_BASE, 32))?.description).toBe('<<Summary>>');
+    expect(byKey.get(offsetSlot(SCHEDULE_ID_BASE, 1))).toMatchObject({
+      description: '_upgradeScheduleId[1]: schedule commitment hash-chain link.',
+      allowDifference: false,
+    });
+    expect(byKey.get(offsetSlot(SCHEDULE_ID_BASE, 13))?.description).toBe(
+      '_upgradeScheduleId[13]: schedule commitment hash-chain link.'
+    );
+  });
+
+  it('ignores array element slots past the declared length', () => {
+    const decoded = decodeFixture({
+      accesses: [
+        {
+          account: PROTOCOL_ADDR,
+          storageAccesses: [
+            {
+              account: PROTOCOL_ADDR,
+              slot: slot(2),
+              isWrite: false,
+              previousValue: slot(3),
+              newValue: slot(3),
+            },
+            {
+              account: PROTOCOL_ADDR,
+              slot: offsetSlot(SCHEDULE_ID_BASE, 7),
+              isWrite: true,
+              previousValue: slot(0),
+              newValue: slot(1),
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(decoded.result.stateChanges[0].changes[0].description).toBe('<<Summary>>');
+  });
+
+  it('falls back to placeholders without allowing differences and terminates on preimage cycles', () => {
+    const a = slot(101);
+    const b = slot(102);
+    const decoded = decodeFixture({
+      stateOverrides: [
+        { contractAddress: SAFE_ADDR, overrides: [{ key: slot(99), value: slot(1) }] },
+      ],
+      accesses: [
+        {
+          account: SAFE_ADDR,
+          storageAccesses: [
+            {
+              account: SAFE_ADDR,
+              slot: slot(99),
+              isWrite: true,
+              previousValue: slot(0),
+              newValue: slot(1),
+            },
+            {
+              account: SAFE_ADDR,
+              slot: a,
+              isWrite: true,
+              previousValue: slot(0),
+              newValue: slot(1),
+            },
+          ],
+        },
+      ],
+      preimages: [
+        { slot: a, parent: b },
+        { slot: b, parent: a },
+      ],
+    });
+
+    expect(decoded.result.stateOverrides[0].overrides[0]).toMatchObject({
+      description: '<<OverrideMeaning>>',
+      allowDifference: false,
+    });
+    const byKey = new Map(decoded.result.stateChanges[0].changes.map(c => [c.key, c]));
+    expect(byKey.get(slot(99))).toMatchObject({
+      description: '<<Summary>>',
+      allowDifference: false,
+    });
+    expect(byKey.get(a)?.description).toBe('<<Summary>>');
+  });
+});
+
+describe('reverted access filtering', () => {
+  it('skips reverted account and storage accesses without polluting observed slot values', () => {
+    const decoded = decodeFixture({
+      accesses: [
+        {
+          account: PROTOCOL_ADDR,
+          reverted: false,
+          storageAccesses: [
+            {
+              account: PROTOCOL_ADDR,
+              slot: slot(1),
+              isWrite: false,
+              previousValue: slot(13),
+              newValue: slot(13),
+              reverted: false,
+            },
+            {
+              account: PROTOCOL_ADDR,
+              slot: offsetSlot(TIMESTAMPS_BASE, 3),
+              isWrite: true,
+              previousValue: slot(0),
+              newValue: slot(1),
+              reverted: false,
+            },
+            {
+              account: PROTOCOL_ADDR,
+              slot: slot(1),
+              isWrite: true,
+              previousValue: slot(13),
+              newValue: slot(99),
+              reverted: true,
+            },
+            {
+              account: PROTOCOL_ADDR,
+              slot: slot(5),
+              isWrite: true,
+              previousValue: slot(0),
+              newValue: slot(42),
+              reverted: true,
+            },
+          ],
+        },
+        {
+          account: OTHER_ADDR,
+          reverted: true,
+          storageAccesses: [
+            {
+              account: PROTOCOL_ADDR,
+              slot: slot(1),
+              isWrite: true,
+              previousValue: slot(13),
+              newValue: slot(200),
+              reverted: false,
+            },
+            {
+              account: OTHER_ADDR,
+              slot: slot(7),
+              isWrite: true,
+              previousValue: slot(0),
+              newValue: slot(9),
+              reverted: false,
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(decoded.result.stateChanges).toHaveLength(1);
+    expect(decoded.result.stateChanges[0].address.toLowerCase()).toBe(PROTOCOL_ADDR);
+    expect(decoded.result.stateChanges[0].changes).toHaveLength(1);
+    expect(decoded.result.stateChanges[0].changes[0]).toMatchObject({
+      key: offsetSlot(TIMESTAMPS_BASE, 3),
+      // Clamped to 12 (length 13), proving reverted writes of 99 and 200 did not pollute slotValues.
+      description: '_timestamps[12]: L2 activation timestamps for these upgrade ids.',
+    });
+  });
+
+  it('skips reverted account accesses in balance changes', () => {
+    const decoded = decodeFixture({
+      accesses: [
+        {
+          account: PROTOCOL_ADDR,
+          kind: 0,
+          oldBalance: BigInt(100),
+          newBalance: BigInt(150),
+          reverted: false,
+        },
+        {
+          account: PROTOCOL_ADDR,
+          kind: 0,
+          oldBalance: BigInt(150),
+          newBalance: BigInt(0),
+          reverted: true,
+        },
+        {
+          account: OTHER_ADDR,
+          kind: 0,
+          oldBalance: BigInt(500),
+          newBalance: BigInt(1000),
+          reverted: true,
+        },
+      ],
+    });
+
+    expect(decoded.result.balanceChanges).toHaveLength(1);
+    expect(decoded.result.balanceChanges?.[0]).toMatchObject({
+      address: PROTOCOL_ADDR,
+      before: slot(100),
+      after: slot(150),
+    });
+  });
+});
