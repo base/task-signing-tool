@@ -651,4 +651,50 @@ describe('StateDiffClient.simulate locking, containment, and cleanup', () => {
       await fs.rm(outsideDir, { recursive: true, force: true });
     }
   });
+
+  it('rejects malformed or schema-invalid stateDiff.json and cleans up the file', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'state-diff-schema-'));
+    const evmDir = path.join(tmpRoot, 'evm');
+    await fs.mkdir(evmDir, { recursive: true });
+    const stateDiffFile = path.join(evmDir, 'stateDiff.json');
+    const client = new StateDiffClient(0, tmpRoot);
+    const server = await startJsonRpcServer((parsed, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: parsed.id, result: '0x1' }));
+    });
+    const spy = spyRunCommand(client);
+
+    try {
+      spy.mockImplementationOnce(async () => {
+        await fs.writeFile(stateDiffFile, '{not-json');
+        return mockResult({ code: 0 });
+      });
+      await expect(client.simulate(server.url, ['forge', 'script', 'A'], evmDir)).rejects.toThrow(
+        /Invalid JSON in stateDiff\.json/
+      );
+      await expect(fs.access(stateDiffFile)).rejects.toThrow();
+
+      spy.mockImplementationOnce(async () => {
+        await fs.writeFile(
+          stateDiffFile,
+          JSON.stringify({
+            targetSafe: 'not-an-address',
+            dataToSign: '0x1901',
+            stateDiff: 'not-hex',
+            preimages: '0x',
+            overrides: '0x',
+          })
+        );
+        return mockResult({ code: 0 });
+      });
+      await expect(client.simulate(server.url, ['forge', 'script', 'A'], evmDir)).rejects.toThrow(
+        /Invalid stateDiff\.json.*targetSafe.*stateDiff/
+      );
+      await expect(fs.access(stateDiffFile)).rejects.toThrow();
+    } finally {
+      spy.mockRestore();
+      await server.close();
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
 });

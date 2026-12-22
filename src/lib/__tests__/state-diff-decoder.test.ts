@@ -236,13 +236,13 @@ describe('contracts.json config resolution', () => {
     });
   });
 
-  it('normalizes uppercase contract addresses and slot keys via storageLayouts references', () => {
-    const upperAddr = '0xAABBCCDDEEFF00112233445566778899AABBCCDD' as Address;
+  it('normalizes checksummed contract addresses and uppercase slot keys via storageLayouts references', () => {
+    const mixedCaseAddr = '0xAAbbCCDdeEFf00112233445566778899aABBcCDd' as Address;
     const upperSlot = `0x${'AB'.repeat(32)}` as Hex;
     const config = resolveContractsConfig({
       contracts: {
         '1': {
-          [upperAddr]: {
+          [mixedCaseAddr]: {
             name: 'Example',
             slots: '{{storageLayouts.demo}}',
           },
@@ -259,10 +259,10 @@ describe('contracts.json config resolution', () => {
       {
         accesses: [
           {
-            account: upperAddr.toLowerCase() as Address,
+            account: mixedCaseAddr.toLowerCase() as Address,
             storageAccesses: [
               {
-                account: upperAddr.toLowerCase() as Address,
+                account: mixedCaseAddr.toLowerCase() as Address,
                 slot: upperSlot.toLowerCase() as Hex,
                 isWrite: true,
                 previousValue: slot(0),
@@ -279,6 +279,157 @@ describe('contracts.json config resolution', () => {
       name: 'Example',
       changes: [{ description: 'Demo slot' }],
     });
+  });
+
+  it('rejects malformed contracts config, non-canonical chain IDs, and bad keys', () => {
+    expect(() => resolveContractsConfig({ contracts: {}, storageLayouts: 'bad' })).toThrow();
+    for (const badChainId of ['not-a-chain', '0', '01']) {
+      expect(() =>
+        resolveContractsConfig({ contracts: { [badChainId]: {} }, storageLayouts: {} })
+      ).toThrow(/Chain ID/);
+    }
+    for (const badAddress of ['0x1234', '0x9855054731540a48b28990b63dcf4f33d8ae46A1']) {
+      expect(() =>
+        resolveContractsConfig({
+          contracts: { '1': { [badAddress]: { name: 'BadAddress', slots: {} } } },
+          storageLayouts: {},
+        })
+      ).toThrow(/Contract address/);
+    }
+    expect(() =>
+      resolveContractsConfig({
+        contracts: {
+          '1': {
+            [PROTOCOL_ADDR]: { name: 'BadSlotKey', slots: { '0x1234': slotCfg('bad') } },
+          },
+        },
+        storageLayouts: {},
+      })
+    ).toThrow(/Slot key/);
+  });
+
+  it('rejects invalid template syntax, missing layouts, prototype keys, unknown keys, and case collisions', () => {
+    const addrLower = '0x00000000000000000000000000000000000000aa';
+    const addrUpper = '0x00000000000000000000000000000000000000AA';
+
+    expect(() =>
+      resolveContractsConfig({
+        contracts: { '1': { [PROTOCOL_ADDR]: { name: 'A', slots: '{{other.foo}}' } } },
+        storageLayouts: {},
+      })
+    ).toThrow(/Invalid slots reference/);
+
+    expect(() =>
+      resolveContractsConfig({
+        contracts: { '1': { [PROTOCOL_ADDR]: { name: 'A', slots: '{{storageLayouts.missing}}' } } },
+        storageLayouts: {},
+      })
+    ).toThrow(/Missing storageLayouts\.missing/);
+
+    expect(() =>
+      resolveContractsConfig({
+        contracts: {
+          '1': { [PROTOCOL_ADDR]: { name: 'A', slots: '{{storageLayouts.toString}}' } },
+        },
+        storageLayouts: {},
+      })
+    ).toThrow(/Missing storageLayouts\.toString/);
+
+    expect(() =>
+      resolveContractsConfig(JSON.parse('{"contracts":{},"storageLayouts":{"__proto__":{}}}'))
+    ).toThrow(/__proto__/);
+
+    expect(() =>
+      resolveContractsConfig(JSON.parse('{"contracts":{"__proto__":{}},"storageLayouts":{}}'))
+    ).toThrow(/__proto__/);
+
+    expect(() =>
+      resolveContractsConfig({
+        contracts: {},
+        storageLayouts: { constructor: {} },
+      })
+    ).toThrow(/reserved/i);
+
+    expect(() =>
+      resolveContractsConfig({
+        contracts: {},
+        storageLayouts: { 'bad}}name': {} },
+      })
+    ).toThrow(/Layout name/);
+
+    expect(() =>
+      resolveContractsConfig({
+        contracts: {
+          '1': { [PROTOCOL_ADDR]: { name: 'A', slots: '{{storageLayouts.__proto__}}' } },
+        },
+        storageLayouts: {},
+      })
+    ).toThrow(/Missing storageLayouts\.__proto__/);
+
+    expect(() =>
+      resolveContractsConfig({
+        contracts: {},
+        storageLayouts: { demo: { [slot(1)]: { ...slotCfg('typo'), allowDifferences: true } } },
+      })
+    ).toThrow();
+
+    expect(() =>
+      resolveContractsConfig({ contracts: {}, storageLayouts: {}, extraRootKey: true })
+    ).toThrow();
+
+    expect(() =>
+      resolveContractsConfig({
+        contracts: {
+          '1': {
+            [addrLower]: { name: 'First', slots: {} },
+            [addrUpper]: { name: 'Second', slots: {} },
+          },
+        },
+        storageLayouts: {},
+      })
+    ).toThrow(/Duplicate contract address/);
+
+    expect(() =>
+      resolveContractsConfig({
+        contracts: {},
+        storageLayouts: {
+          demo: {
+            [`0x${'ab'.repeat(32)}`]: slotCfg('lower'),
+            [`0x${'AB'.repeat(32)}`]: slotCfg('upper'),
+          },
+        },
+      })
+    ).toThrow(/Duplicate slot key/);
+  });
+
+  it('freezes resolved contract configs so shared layouts cannot be mutated', () => {
+    const config = resolveContractsConfig({
+      contracts: {
+        '1': {
+          [PROTOCOL_ADDR]: { name: 'First', slots: '{{storageLayouts.demo}}' },
+          [OTHER_ADDR]: { name: 'Second', slots: '{{storageLayouts.demo}}' },
+        },
+      },
+      storageLayouts: {
+        demo: {
+          [slot(1)]: slotCfg('Demo slot', {
+            elements: { label: '_demo', summary: 'demo element', maxSlots: 4 },
+          }),
+        },
+      },
+    });
+
+    const assertDeeplyFrozen = (value: unknown, visited = new Set<unknown>()): number => {
+      if (typeof value !== 'object' || value === null || visited.has(value)) return 0;
+      visited.add(value);
+      expect(Object.isFrozen(value)).toBe(true);
+      let count = 1;
+      for (const child of Object.values(value)) {
+        count += assertDeeplyFrozen(child, visited);
+      }
+      return count;
+    };
+    expect(assertDeeplyFrozen(config)).toBeGreaterThanOrEqual(7);
   });
 });
 
@@ -783,5 +934,211 @@ describe('reverted access filtering', () => {
       before: slot(100),
       after: slot(150),
     });
+  });
+
+  it('skips DelegateCall accesses, omits net-zero balances, and throws on negative initial balance', () => {
+    const withDelegateCall = decodeFixture({
+      accesses: [
+        {
+          account: PROTOCOL_ADDR,
+          kind: 0,
+          oldBalance: BigInt(100),
+          newBalance: BigInt(150),
+        },
+        {
+          account: PROTOCOL_ADDR,
+          kind: 1, // DelegateCall
+          oldBalance: BigInt(150),
+          newBalance: BigInt(300),
+        },
+      ],
+    });
+    expect(withDelegateCall.result.balanceChanges).toHaveLength(1);
+    expect(withDelegateCall.result.balanceChanges?.[0]).toMatchObject({
+      address: PROTOCOL_ADDR,
+      before: slot(100),
+      after: slot(150),
+    });
+
+    const netZero = decodeFixture({
+      accesses: [
+        { account: PROTOCOL_ADDR, kind: 0, oldBalance: BigInt(100), newBalance: BigInt(150) },
+        { account: PROTOCOL_ADDR, kind: 0, oldBalance: BigInt(150), newBalance: BigInt(100) },
+      ],
+    });
+    expect(netZero.result.balanceChanges).toEqual([]);
+
+    expect(() =>
+      decodeFixture({
+        accesses: [
+          { account: PROTOCOL_ADDR, kind: 0, oldBalance: BigInt(0), newBalance: BigInt(100) },
+          { account: PROTOCOL_ADDR, kind: 0, oldBalance: BigInt(0), newBalance: BigInt(50) },
+        ],
+      })
+    ).toThrow(/Negative balance calculated/);
+  });
+});
+
+describe('schema validation, ABI error context, merging, and deterministic sorting', () => {
+  it('normalizes omitted, null, and empty safeTx variants and rejects malformed stateDiff.json fields', () => {
+    const valid = buildStateDiffPayload();
+    const baseOpts = {
+      cmd: 'forge script Test',
+      ledgerId: 0,
+      rpcUrl: 'https://eth.example',
+      chainId: '1',
+      config: buildTestConfig(),
+      sourcePath: '/tmp/stateDiff.json',
+    };
+
+    expect(decodeStateDiffFile(valid, baseOpts).safeTxTypedData).toBeUndefined();
+    expect(decodeStateDiffFile({ ...valid, safeTx: '' }, baseOpts).safeTxTypedData).toBeUndefined();
+    expect(
+      decodeStateDiffFile({ ...valid, safeTx: null }, baseOpts).safeTxTypedData
+    ).toBeUndefined();
+
+    const badChecksumSafe = '0x9855054731540a48b28990b63dcf4f33d8ae46A1';
+    for (const [patch, pattern] of [
+      [{ targetSafe: 'bad' }, /Invalid stateDiff\.json at \/tmp\/stateDiff\.json:.*targetSafe/],
+      [{ targetSafe: badChecksumSafe }, /Invalid stateDiff\.json.*targetSafe/],
+      [{ stateDiff: '0x' }, /Invalid stateDiff\.json.*stateDiff/],
+      [{ preimages: '0x' }, /Invalid stateDiff\.json.*preimages/],
+      [{ overrides: '0x' }, /Invalid stateDiff\.json.*overrides/],
+      [{ safeTx: '0x' }, /Invalid stateDiff\.json.*safeTx/],
+      [{ safeTx: 123 }, /Invalid stateDiff\.json.*safeTx/],
+      [{ safeTx: 'not-hex' }, /Invalid stateDiff\.json.*safeTx/],
+      [{ safeTx: '0xabc' }, /Invalid stateDiff\.json.*safeTx/],
+    ] as const) {
+      expect(() => decodeStateDiffFile({ ...valid, ...patch }, baseOpts)).toThrow(pattern);
+    }
+    for (const badChainId of ['', '0', '01', '0x1', 'mainnet']) {
+      expect(() => decodeStateDiffFile(valid, { ...baseOpts, chainId: badChainId })).toThrow(
+        /Invalid chainId/
+      );
+    }
+  });
+
+  it('reports the failing field name and sourcePath on truncated or corrupt ABI payloads', () => {
+    const valid = buildStateDiffPayload();
+    const opts = {
+      cmd: 'forge script Test',
+      ledgerId: 0,
+      rpcUrl: 'https://eth.example',
+      chainId: '1',
+      config: buildTestConfig(),
+      sourcePath: '/tmp/stateDiff.json',
+    };
+
+    for (const field of ['overrides', 'stateDiff', 'preimages', 'safeTx'] as const) {
+      expect(() => decodeStateDiffFile({ ...valid, [field]: '0xdeadbeef' }, opts)).toThrow(
+        new RegExp(`Failed to decode stateDiff\\.json field "${field}" at /tmp/stateDiff\\.json:`)
+      );
+    }
+  });
+
+  it('merges duplicate contract override entries with last-write-wins semantics', () => {
+    const decoded = decodeFixture({
+      stateOverrides: [
+        {
+          contractAddress: SAFE_ADDR,
+          overrides: [
+            { key: slot(5), value: slot(1) },
+            { key: slot(2), value: slot(10) },
+          ],
+        },
+        {
+          contractAddress: CHECKSUM_SAFE as Address,
+          overrides: [
+            { key: slot(5), value: slot(99) },
+            { key: slot(3), value: slot(20) },
+          ],
+        },
+      ],
+    });
+
+    expect(decoded.result.stateOverrides).toHaveLength(1);
+    expect(decoded.result.stateOverrides[0].overrides.map(o => [o.key, o.value])).toEqual([
+      [slot(2), slot(10)],
+      [slot(3), slot(20)],
+      [slot(5), slot(99)],
+    ]);
+  });
+
+  it('sorts overrides, diffs, and balance changes deterministically by lowercase hex', () => {
+    // EIP-55 checksums are ...00a0 (lowercase 'a') and ...00B0 (uppercase 'B'), so raw ASCII
+    // order would put addrHigh before addrLow unless comparison lowercases first.
+    const addrHigh: Address = '0x00000000000000000000000000000000000000b0';
+    const addrLow: Address = '0x00000000000000000000000000000000000000a0';
+
+    const decoded = decodeFixture({
+      stateOverrides: [
+        {
+          contractAddress: addrHigh,
+          overrides: [
+            { key: slot(10), value: slot(1) },
+            { key: slot(2), value: slot(2) },
+          ],
+        },
+        {
+          contractAddress: addrLow,
+          overrides: [{ key: slot(3), value: slot(4) }],
+        },
+      ],
+      accesses: [
+        {
+          account: addrHigh,
+          oldBalance: BigInt(0),
+          newBalance: BigInt(10),
+          storageAccesses: [
+            {
+              account: addrHigh,
+              slot: slot(10),
+              isWrite: true,
+              previousValue: slot(0),
+              newValue: slot(1),
+            },
+            {
+              account: addrHigh,
+              slot: slot(2),
+              isWrite: true,
+              previousValue: slot(0),
+              newValue: slot(1),
+            },
+          ],
+        },
+        {
+          account: addrLow,
+          oldBalance: BigInt(0),
+          newBalance: BigInt(20),
+          storageAccesses: [
+            {
+              account: addrLow,
+              slot: slot(1),
+              isWrite: true,
+              previousValue: slot(0),
+              newValue: slot(1),
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(decoded.result.stateOverrides.map(o => o.address.toLowerCase())).toEqual([
+      addrLow,
+      addrHigh,
+    ]);
+    expect(decoded.result.stateOverrides[1]?.overrides.map(o => o.key)).toEqual([
+      slot(2),
+      slot(10),
+    ]);
+    expect(decoded.result.stateChanges.map(c => c.address.toLowerCase())).toEqual([
+      addrLow,
+      addrHigh,
+    ]);
+    expect(decoded.result.stateChanges[1]?.changes.map(c => c.key)).toEqual([slot(2), slot(10)]);
+    expect(decoded.result.balanceChanges?.map(b => b.address.toLowerCase())).toEqual([
+      addrLow,
+      addrHigh,
+    ]);
   });
 });

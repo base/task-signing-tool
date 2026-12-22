@@ -120,12 +120,13 @@ export class StateDiffClient {
 
       const chainIdStr = await this.fetchChainId(rpcUrl, options?.signal);
 
-      const rawStateDiff = await this.readEncodedStateDiff(stateDiffPath);
+      const rawStateDiff = await this.readRawStateDiff(stateDiffPath);
       const { result, safeTxTypedData } = decodeStateDiffFile(rawStateDiff, {
         cmd,
         ledgerId: this.ledgerId,
         rpcUrl,
         chainId: chainIdStr,
+        sourcePath: stateDiffPath,
       });
 
       console.log('✅ State-diff transformation completed');
@@ -203,15 +204,24 @@ export class StateDiffClient {
     return path.join(path.resolve(workdir), 'stateDiff.json');
   }
 
-  private async readEncodedStateDiff(filePath: string): Promise<unknown> {
+  private async readRawStateDiff(filePath: string): Promise<unknown> {
+    let raw: string;
     try {
-      const raw = await fs.readFile(filePath, 'utf-8');
-      return JSON.parse(raw);
+      raw = await fs.readFile(filePath, 'utf-8');
     } catch (err: unknown) {
       if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
         throw new Error(`stateDiff.json not found at ${filePath}`);
       }
       throw err;
+    }
+
+    try {
+      return JSON.parse(raw);
+    } catch (err: unknown) {
+      throw new Error(
+        `Invalid JSON in stateDiff.json at ${filePath}: ${err instanceof Error ? err.message : String(err)}`,
+        { cause: err }
+      );
     }
   }
 

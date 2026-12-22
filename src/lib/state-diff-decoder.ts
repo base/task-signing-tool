@@ -2,23 +2,33 @@ import {
   decodeAbiParameters,
   encodeAbiParameters,
   getAddress,
+  isAddress,
   keccak256,
   type Address,
   type Hex,
 } from 'viem';
+import { z } from 'zod';
+import { AddressSchema } from './config-schemas';
 import contractsCfg from './config/contracts.json';
 import { buildSafeTxTypedData, type SafeTxTypedData } from './safe-typed-data';
 import type { BalanceChange, StateChange, StateOverride, TaskConfig } from './types/index';
 
-type ParsedInput = {
-  targetSafe: string;
-  dataToSign: string; // EIP-712 0x1901 + domain(32B) + message(32B)
-  stateDiff: string; // hex-encoded ABI tuple[]
-  preimages: string; // hex-encoded ABI tuple[]
-  overrides: string; // hex-encoded ABI tuple
-  // Optional hex-encoded ABI SafeTx struct for targetSafe; needed for Trezor (full EIP-712) signing.
-  safeTx?: string;
-};
+/**
+ * Mirrors Foundry's `VmSafe.AccountAccessKind` enum (`forge-std/src/Vm.sol`).
+ */
+const AccountAccessKind = {
+  Call: 0,
+  DelegateCall: 1,
+  CallCode: 2,
+  StaticCall: 3,
+  Create: 4,
+  SelfDestruct: 5,
+  Resume: 6,
+  Balance: 7,
+  Extcodesize: 8,
+  Extcodehash: 9,
+  Extcodecopy: 10,
+} as const;
 
 type StorageOverrideDecoded = { key: Hex; value: Hex };
 type StateOverrideDecoded = {
@@ -66,29 +76,201 @@ type AccountStorageDiff = {
   slotValues: Map<Hex, Hex>;
 };
 
+const CHAIN_ID_REGEX = /^[1-9]\d*$/;
+const HEX_32_REGEX = /^0x[0-9a-fA-F]{64}$/;
+const NON_EMPTY_HEX_BYTES_REGEX = /^0x(?:[0-9a-fA-F]{2})+$/;
+const LAYOUT_NAME_REGEX = /^[A-Za-z_][A-Za-z0-9_-]*$/;
+const RESERVED_LAYOUT_NAMES = new Set(['__proto__', 'constructor', 'prototype']);
+const STORAGE_LAYOUT_REF_REGEX = /^\{\{storageLayouts\.(.+)\}\}$/;
+
+function strictRecord<K extends z.ZodType<string>, V extends z.ZodTypeAny>(
+  keySchema: K,
+  valueSchema: V
+) {
+  // Zod v4's z.record silently skips an own "__proto__" key from JSON.parse; reject it explicitly.
+  return z
+    .custom<Record<string, unknown>>(
+      val => typeof val === 'object' && val !== null && !Array.isArray(val),
+      { error: 'Expected object' }
+    )
+    .superRefine((val, ctx) => {
+      if (Object.prototype.hasOwnProperty.call(val, '__proto__')) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['__proto__'],
+          message: 'Reserved key "__proto__" is not allowed',
+        });
+      }
+    })
+    .pipe(z.record(keySchema, valueSchema));
+}
+
+const ContractAddressKeySchema = z
+  .string()
+  .refine(
+    val => isAddress(val),
+    'Contract address must be a valid 20-byte Ethereum address (lowercase or EIP-55 checksum)'
+  );
+
+const NonEmptyHexBytesSchema = z
+  .string()
+  .regex(NON_EMPTY_HEX_BYTES_REGEX, 'must be a non-empty 0x-prefixed hex byte string')
+  .transform(val => val as Hex);
+
+const StateDiffFileSchema = z.object({
+  targetSafe: AddressSchema,
+  dataToSign: z.string().transform((val, ctx) => {
+    try {
+      return getDomainAndMessageHashes(val);
+    } catch (err) {
+      ctx.addIssue({
+        code: 'custom',
+        message: err instanceof Error ? err.message : String(err),
+      });
+      return z.NEVER;
+    }
+  }),
+  stateDiff: NonEmptyHexBytesSchema,
+  preimages: NonEmptyHexBytesSchema,
+  overrides: NonEmptyHexBytesSchema,
+  // Optional hex-encoded ABI SafeTx struct for targetSafe; needed for Trezor (full EIP-712) signing.
+  // Omitted, null, and "" normalize to undefined; empty bytes "0x" and invalid hex are rejected.
+  safeTx: z
+    .union([z.literal(''), NonEmptyHexBytesSchema], {
+      error: 'safeTx must be a non-empty 0x-prefixed hex byte string',
+    })
+    .nullish()
+    .transform((val): Hex | undefined => (val ? val : undefined)),
+});
+
 // Elements of a dynamic array, declared on the slot holding the array's length. Foundry only
 // records mapping preimages, so element slots never appear in `parentMap` and are derived from
 // the base slot instead.
-type SlotElementsCfg = {
-  // Variable name used to label the resolved index, e.g. `_timestamps[3]`.
-  label: string;
-  // Clause appended after the label to describe what an element holds.
-  summary: string;
-  // Number of element slots to recognise, starting at `keccak256(baseSlot)`.
-  maxSlots: number;
-  // Elements packed into each 32-byte slot. Defaults to one element per slot.
-  perSlot?: number;
-  allowDifference?: boolean;
-};
-type SlotCfg = {
-  summary: string;
-  overrideMeaning: string;
-  allowDifference: boolean;
-  allowOverrideDifference: boolean;
-  elements?: SlotElementsCfg;
+const SlotElementsCfgSchema = z
+  .object({
+    // Variable name used to label the resolved index, e.g. `_timestamps[3]`.
+    label: z.string().min(1),
+    // Clause appended after the label to describe what an element holds.
+    summary: z.string().min(1),
+    // Number of element slots to recognise, starting at `keccak256(baseSlot)`.
+    maxSlots: z.number().int().positive(),
+    // Elements packed into each 32-byte slot. Defaults to one element per slot.
+    perSlot: z.number().int().positive().optional(),
+    allowDifference: z.boolean().optional(),
+  })
+  .strict();
+
+const SlotCfgSchema = z
+  .object({
+    summary: z.string(),
+    overrideMeaning: z.string(),
+    allowDifference: z.boolean(),
+    allowOverrideDifference: z.boolean(),
+    elements: SlotElementsCfgSchema.optional(),
+  })
+  .strict();
+
+const SlotMapSchema = strictRecord(
+  z.string().regex(HEX_32_REGEX, 'Slot key must be a 32-byte 0x-prefixed hex string'),
+  SlotCfgSchema
+);
+
+const RawContractCfgSchema = z
+  .object({
+    name: z.string().min(1),
+    slots: z
+      .union([
+        z
+          .string()
+          .regex(
+            STORAGE_LAYOUT_REF_REGEX,
+            'Invalid slots reference: must match "{{storageLayouts.<name>}}"'
+          ),
+        SlotMapSchema,
+      ])
+      .optional(),
+  })
+  .strict();
+
+function checkDuplicateLowerKeys(
+  record: Record<string, unknown>,
+  basePath: (string | number)[],
+  label: string,
+  ctx: z.RefinementCtx
+): void {
+  const seen = new Set<string>();
+  for (const key of Object.keys(record)) {
+    const lower = key.toLowerCase();
+    if (seen.has(lower)) {
+      ctx.addIssue({
+        code: 'custom',
+        path: [...basePath, key],
+        message: `Duplicate ${label} differing only in case: ${key}`,
+      });
+    } else {
+      seen.add(lower);
+    }
+  }
+}
+
+const ContractsConfigSchema = z
+  .object({
+    contracts: strictRecord(
+      z
+        .string()
+        .regex(CHAIN_ID_REGEX, 'Chain ID must be a positive numeric string without leading zeros'),
+      strictRecord(ContractAddressKeySchema, RawContractCfgSchema)
+    ),
+    storageLayouts: strictRecord(
+      z
+        .string()
+        .regex(
+          LAYOUT_NAME_REGEX,
+          'Layout name must start with a letter or underscore and contain only letters, digits, underscores, or hyphens'
+        )
+        .refine(name => !RESERVED_LAYOUT_NAMES.has(name), 'Layout name is reserved'),
+      SlotMapSchema
+    ),
+  })
+  .strict()
+  .superRefine((data, ctx) => {
+    for (const [layoutName, slots] of Object.entries(data.storageLayouts)) {
+      checkDuplicateLowerKeys(slots, ['storageLayouts', layoutName], 'slot key', ctx);
+    }
+
+    for (const [chainId, contracts] of Object.entries(data.contracts)) {
+      checkDuplicateLowerKeys(contracts, ['contracts', chainId], 'contract address', ctx);
+      for (const [addr, def] of Object.entries(contracts)) {
+        if (typeof def.slots === 'string') {
+          const match = def.slots.match(STORAGE_LAYOUT_REF_REGEX);
+          const layoutName = match?.[1];
+          if (
+            !layoutName ||
+            !Object.prototype.hasOwnProperty.call(data.storageLayouts, layoutName)
+          ) {
+            ctx.addIssue({
+              code: 'custom',
+              path: ['contracts', chainId, addr, 'slots'],
+              message: `Missing storageLayouts.${layoutName ?? def.slots} for ${addr} on ${chainId}`,
+            });
+          }
+        } else if (def.slots) {
+          checkDuplicateLowerKeys(
+            def.slots,
+            ['contracts', chainId, addr, 'slots'],
+            'slot key',
+            ctx
+          );
+        }
+      }
+    }
+  });
+
+type SlotElementsCfg = Readonly<z.infer<typeof SlotElementsCfgSchema>>;
+type SlotCfg = Readonly<Omit<z.infer<typeof SlotCfgSchema>, 'elements'>> & {
+  readonly elements?: SlotElementsCfg;
 };
 type ContractCfg = { readonly name: string; readonly slots: Readonly<Record<string, SlotCfg>> };
-type RawContractCfg = { name: string; slots?: string | Record<string, SlotCfg> };
 
 // Extra context used to resolve slots that are derived rather than declared.
 type SlotResolutionCtx = {
@@ -115,6 +297,7 @@ export type DecodeStateDiffOptions = {
   rpcUrl: string;
   chainId: string;
   config?: ResolvedContractsConfig;
+  sourcePath?: string;
 };
 
 export type DecodedStateDiffResult = {
@@ -124,10 +307,13 @@ export type DecodedStateDiffResult = {
 
 let cachedBundledConfig: InternalResolvedContractsConfig | null = null;
 
-function normalizeHex(hex: string): Hex {
-  const h = (hex || '').toLowerCase();
-  if (!h.startsWith('0x')) return ('0x' + h) as Hex;
-  return ('0x' + h.slice(2)) as Hex;
+/**
+ * Locale-independent UTF-16 code-unit lexical comparator for deterministic output sorting.
+ */
+function compareLexically(a: string, b: string): number {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  return 0;
 }
 
 function normalize32(h: string): Hex {
@@ -137,9 +323,7 @@ function normalize32(h: string): Hex {
 }
 
 function equalHex(a: string, b: string): boolean {
-  const na = normalize32(a);
-  const nb = normalize32(b);
-  return na === nb;
+  return normalize32(a) === normalize32(b);
 }
 
 function bigintToHex(value: bigint): Hex {
@@ -147,61 +331,50 @@ function bigintToHex(value: bigint): Hex {
   return ('0x' + value.toString(16)) as Hex;
 }
 
+function freezeSlotMap(slots: Record<string, SlotCfg>): Readonly<Record<string, SlotCfg>> {
+  const normalized: Record<string, SlotCfg> = Object.create(null);
+  for (const [key, value] of Object.entries(slots)) {
+    normalized[key.toLowerCase()] = Object.freeze({
+      ...value,
+      ...(value.elements ? { elements: Object.freeze({ ...value.elements }) } : {}),
+    });
+  }
+  return Object.freeze(normalized);
+}
+
 export function resolveContractsConfig(rawConfig: unknown): ResolvedContractsConfig {
-  const parsed = rawConfig as {
-    contracts: Record<string, Record<string, RawContractCfg>>;
-    storageLayouts: Record<string, Record<string, SlotCfg>>;
-  };
+  const parsed = ContractsConfigSchema.parse(rawConfig);
+  const contractsByChain: Record<string, Readonly<Record<string, ContractCfg>>> = Object.create(
+    null
+  );
 
-  const out: { contracts: Record<string, Record<string, ContractCfg>> } = { contracts: {} };
-
-  // Normalize storage layouts: ensure lowercase slot keys
-  const normalizedLayouts: Record<string, Record<string, SlotCfg>> = {};
-  for (const [layoutName, slots] of Object.entries(parsed.storageLayouts || {})) {
-    const layoutSlots: Record<string, SlotCfg> = {};
-    for (const [slotKey, slotVal] of Object.entries(slots || {})) {
-      layoutSlots[slotKey.toLowerCase()] = slotVal;
-    }
-    normalizedLayouts[layoutName] = layoutSlots;
+  const normalizedLayouts: Record<string, Readonly<Record<string, SlotCfg>>> = Object.create(null);
+  for (const [layoutName, slots] of Object.entries(parsed.storageLayouts)) {
+    normalizedLayouts[layoutName] = freezeSlotMap(slots);
   }
 
-  for (const [chainId, contracts] of Object.entries(parsed.contracts || {})) {
-    const lowerChain = chainId.trim();
-    out.contracts[lowerChain] = {};
-    for (const [addr, def] of Object.entries(contracts || {})) {
+  for (const [chainId, contracts] of Object.entries(parsed.contracts)) {
+    const chainMap: Record<string, ContractCfg> = Object.create(null);
+    for (const [addr, def] of Object.entries(contracts)) {
       const lowerAddr = addr.toLowerCase();
       const rawSlots = def.slots;
-      let slots: Record<string, SlotCfg> = {};
+      let slots: Readonly<Record<string, SlotCfg>> = Object.freeze(Object.create(null));
 
       if (typeof rawSlots === 'string') {
-        // Expect pattern: "{{storageLayouts.NAME}}"
-        const m = rawSlots.match(/^\{\{storageLayouts\.(.+)\}\}$/);
-        if (!m) {
-          throw new Error(`Invalid slots reference for ${addr} on chain ${chainId}: ${rawSlots}`);
-        }
-        const layout = normalizedLayouts[m[1]];
-        if (!layout) {
-          throw new Error(`Missing storageLayouts.${m[1]} for ${addr} on ${chainId}`);
-        }
-        slots = layout;
-      } else if (rawSlots && typeof rawSlots === 'object') {
-        // Inline slots, normalize keys and field names
-        const inline: Record<string, SlotCfg> = {};
-        for (const [k, v] of Object.entries(rawSlots as Record<string, SlotCfg>)) {
-          inline[k.toLowerCase()] = v;
-        }
-        slots = inline;
-      } else {
-        slots = {};
+        const match = rawSlots.match(STORAGE_LAYOUT_REF_REGEX);
+        slots = normalizedLayouts[match![1]];
+      } else if (rawSlots) {
+        slots = freezeSlotMap(rawSlots);
       }
 
-      const normalizedSlots: Record<string, SlotCfg> = {};
-      for (const [k, v] of Object.entries(slots)) normalizedSlots[k.toLowerCase()] = v;
-      out.contracts[lowerChain][lowerAddr] = { name: def.name, slots: normalizedSlots };
+      chainMap[lowerAddr] = Object.freeze({ name: def.name, slots });
     }
+    contractsByChain[chainId] = Object.freeze(chainMap);
   }
 
-  return out as InternalResolvedContractsConfig;
+  return Object.freeze({
+    contracts: Object.freeze(contractsByChain),
+  }) as InternalResolvedContractsConfig;
 }
 
 function loadBundledContractsConfig(): InternalResolvedContractsConfig {
@@ -230,7 +403,7 @@ function getDomainAndMessageHashes(dataToSign: string): { domainHash: Hex; messa
   return { domainHash, messageHash };
 }
 
-function decodeOverrides(encoded: string): PayloadDecoded {
+function decodeOverrides(encoded: Hex): PayloadDecoded {
   const [tuple] = decodeAbiParameters(
     [
       {
@@ -257,12 +430,12 @@ function decodeOverrides(encoded: string): PayloadDecoded {
         ],
       },
     ],
-    encoded as Hex
+    encoded
   );
   return tuple;
 }
 
-function decodeStateDiff(encoded: string): readonly VmSafeAccountAccess[] {
+function decodeStateDiff(encoded: Hex): readonly VmSafeAccountAccess[] {
   const [accesses] = decodeAbiParameters(
     [
       {
@@ -304,13 +477,13 @@ function decodeStateDiff(encoded: string): readonly VmSafeAccountAccess[] {
         ],
       },
     ],
-    encoded as Hex
+    encoded
   );
 
   return accesses;
 }
 
-function decodePreimages(encoded: string): readonly ParentPreimage[] {
+function decodePreimages(encoded: Hex): readonly ParentPreimage[] {
   const [arr] = decodeAbiParameters(
     [
       {
@@ -322,7 +495,7 @@ function decodePreimages(encoded: string): readonly ParentPreimage[] {
         ],
       },
     ],
-    encoded as Hex
+    encoded
   );
   return arr;
 }
@@ -345,13 +518,13 @@ function buildDiffsMap(
     for (const a of d.storageAccesses) {
       if (a.reverted) continue;
       const addr = a.account.toLowerCase();
-      const slot = normalizeHex(a.slot);
+      const slot = normalize32(a.slot);
       let slotValues = observedSlotValues.get(addr);
       if (!slotValues) {
         slotValues = new Map();
         observedSlotValues.set(addr, slotValues);
       }
-      slotValues.set(slot, normalizeHex(a.newValue));
+      slotValues.set(slot, normalize32(a.newValue));
       if (!a.isWrite) continue;
 
       let acct = diffs.get(addr);
@@ -361,10 +534,10 @@ function buildDiffsMap(
       }
       const existing = acct.storageDiffs.get(slot) || {
         key: slot,
-        before: normalizeHex(a.previousValue),
-        after: normalizeHex(a.previousValue),
+        before: normalize32(a.previousValue),
+        after: normalize32(a.previousValue),
       };
-      existing.after = normalizeHex(a.newValue);
+      existing.after = normalize32(a.newValue);
       if (equalHex(existing.before, existing.after)) {
         acct.storageDiffs.delete(slot);
       } else {
@@ -384,10 +557,9 @@ function convertOverridesToJSON(
   mappingKeys: readonly Address[] = []
 ): StateOverride[] {
   const result: StateOverride[] = [];
-  const chainContracts = cfg.contracts[chainId] || {};
-  // Sort overrides by address
+  const chainContracts = cfg.contracts[chainId];
   const sortedOverrides = [...overrides].sort((a, b) =>
-    a.contractAddress.toLowerCase().localeCompare(b.contractAddress.toLowerCase())
+    compareLexically(a.contractAddress.toLowerCase(), b.contractAddress.toLowerCase())
   );
 
   // Phase 1: aggregate storage slots by address, merging duplicates
@@ -403,22 +575,20 @@ function convertOverridesToJSON(
     const addrLower = o.contractAddress.toLowerCase();
     let entry = aggregated.get(addrLower);
     if (!entry) {
-      const contract = chainContracts[addrLower];
+      const contract = chainContracts?.[addrLower];
       entry = { contract, name: contract?.name ?? '<<ContractName>>', storageMap: new Map() };
       aggregated.set(addrLower, entry);
     }
     for (const s of o.overrides) {
-      entry.storageMap.set(normalizeHex(s.key), {
-        key: normalizeHex(s.key),
-        value: normalizeHex(s.value),
-      });
+      const key = normalize32(s.key);
+      entry.storageMap.set(key, { key, value: normalize32(s.value) });
     }
   }
 
   // Phase 2: emit result, sorted by address (order preserved from sorted input)
   for (const [addrLower, { contract, name, storageMap }] of aggregated) {
     const sortedStorage = Array.from(storageMap.values()).sort((a, b) =>
-      a.key.localeCompare(b.key)
+      compareLexically(a.key, b.key)
     );
     const slotValues = new Map(sortedStorage.map(s => [s.key, s.value]));
     const jsonOverrides = sortedStorage.map(s => {
@@ -443,13 +613,16 @@ function convertDiffsToJSON(
   mappingKeys: readonly Address[] = []
 ): StateChange[] {
   const result: StateChange[] = [];
-  const chainContracts = cfg.contracts[chainId] || {};
-  const sortedDiffs = [...diffs].sort((a, b) => a.address.localeCompare(b.address));
+  const chainContracts = cfg.contracts[chainId];
+  const sortedDiffs = [...diffs].sort((a, b) =>
+    compareLexically(a.address.toLowerCase(), b.address.toLowerCase())
+  );
   for (const d of sortedDiffs) {
-    const contract = chainContracts[d.address];
+    const addrLower = d.address.toLowerCase();
+    const contract = chainContracts?.[addrLower];
     const name = contract?.name ?? '<<ContractName>>';
     const storageArray = Array.from(d.storageDiffs.values());
-    storageArray.sort((a, b) => a.key.localeCompare(b.key));
+    storageArray.sort((a, b) => compareLexically(a.key, b.key));
     const changes = storageArray.map(s => {
       const slotCfg = resolveSlot(contract, s.key, parentMap, {
         mappingKeys,
@@ -457,13 +630,13 @@ function convertDiffsToJSON(
       });
       return {
         key: s.key,
-        before: normalizeHex(s.before),
-        after: normalizeHex(s.after),
+        before: s.before,
+        after: s.after,
         description: slotCfg.summary,
         allowDifference: slotCfg.allowDifference,
       };
     });
-    if (changes.length > 0) result.push({ name, address: getAddress(d.address), changes });
+    if (changes.length > 0) result.push({ name, address: getAddress(addrLower), changes });
   }
   return result;
 }
@@ -476,7 +649,7 @@ function extractBalanceChanges(
     'account' | 'kind' | 'oldBalance' | 'newBalance' | 'reverted'
   >[]
 ): BalanceChange[] {
-  const chainContracts = cfg.contracts[chainId] || {};
+  const chainContracts = cfg.contracts[chainId];
   type BalanceAccumulator = {
     delta: bigint;
     lastNew: bigint;
@@ -487,7 +660,8 @@ function extractBalanceChanges(
   for (const access of decoded) {
     if (access.reverted) continue;
     const delta = access.newBalance - access.oldBalance;
-    if (delta === BigInt(0) || access.kind === 1) continue;
+    // Skip DelegateCall accesses: DELEGATECALL inherits msg.value without transferring ETH.
+    if (delta === BigInt(0) || access.kind === AccountAccessKind.DelegateCall) continue;
     const addr = access.account.toLowerCase();
     const existing = accMap.get(addr);
     if (!existing) {
@@ -502,7 +676,7 @@ function extractBalanceChanges(
 
   for (const [addr, value] of accMap) {
     if (value.delta === BigInt(0)) continue;
-    const contract = chainContracts[addr];
+    const contract = chainContracts?.[addr];
     const name = contract?.name ?? '<<ContractName>>';
     const after = value.lastNew;
     const before = after - value.delta;
@@ -522,7 +696,7 @@ function extractBalanceChanges(
     });
   }
 
-  result.sort((a, b) => a.address.localeCompare(b.address));
+  result.sort((a, b) => compareLexically(a.address.toLowerCase(), b.address.toLowerCase()));
   return result;
 }
 
@@ -619,7 +793,7 @@ function resolveSlot(
   const seen = new Set<Hex>();
   while (!seen.has(current)) {
     seen.add(current);
-    const found = contract?.slots?.[current];
+    const found = contract?.slots[current];
     if (found) return found;
     const parent =
       parentMap.get(current) ?? deriveMappingParent(contract, current, ctx.mappingKeys);
@@ -650,15 +824,50 @@ function collectMappingKeys(
   return Array.from(keys);
 }
 
+function decodeAbiField<T>(
+  field: 'overrides' | 'stateDiff' | 'preimages' | 'safeTx',
+  decode: () => T,
+  location: string
+): T {
+  try {
+    return decode();
+  } catch (err: unknown) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(`Failed to decode stateDiff.json field "${field}"${location}: ${detail}`, {
+      cause: err,
+    });
+  }
+}
+
 export function decodeStateDiffFile(
   raw: unknown,
   options: DecodeStateDiffOptions
 ): DecodedStateDiffResult {
-  const parsed = raw as ParsedInput;
-  const { domainHash, messageHash } = getDomainAndMessageHashes(parsed.dataToSign);
-  const payload = decodeOverrides(parsed.overrides);
-  const decodedDiff = decodeStateDiff(parsed.stateDiff);
-  const parentMap = buildParentMap(decodePreimages(parsed.preimages));
+  if (!CHAIN_ID_REGEX.test(options.chainId)) {
+    throw new Error(
+      `Invalid chainId "${options.chainId}": must be a positive numeric string without leading zeros`
+    );
+  }
+  const location = options.sourcePath ? ` at ${options.sourcePath}` : '';
+  const validated = StateDiffFileSchema.safeParse(raw);
+  if (!validated.success) {
+    const details = validated.error.issues
+      .map(issue => `${issue.path.join('.') || '<root>'}: ${issue.message}`)
+      .join('; ');
+    throw new Error(`Invalid stateDiff.json${location}: ${details}`);
+  }
+
+  const parsed = validated.data;
+  const { domainHash, messageHash } = parsed.dataToSign;
+  const payload = decodeAbiField('overrides', () => decodeOverrides(parsed.overrides), location);
+  const decodedDiff = decodeAbiField(
+    'stateDiff',
+    () => decodeStateDiff(parsed.stateDiff),
+    location
+  );
+  const parentMap = buildParentMap(
+    decodeAbiField('preimages', () => decodePreimages(parsed.preimages), location)
+  );
   const config =
     (options.config as InternalResolvedContractsConfig | undefined) ?? loadBundledContractsConfig();
   const diffs = Array.from(buildDiffsMap(decodedDiff).values());
@@ -670,7 +879,7 @@ export function decodeStateDiffFile(
     ledgerId: options.ledgerId,
     rpcUrl: options.rpcUrl,
     expectedDomainAndMessageHashes: {
-      address: getAddress(parsed.targetSafe),
+      address: parsed.targetSafe,
       domainHash,
       messageHash,
     },
@@ -685,14 +894,20 @@ export function decodeStateDiffFile(
     balanceChanges,
   };
 
-  const safeTxTypedData = parsed.safeTx
-    ? buildSafeTxTypedData({
-        encodedSafeTx: parsed.safeTx,
-        safe: parsed.targetSafe,
-        chainId: options.chainId,
-        domainHash,
-        messageHash,
-      })
+  const encodedSafeTx = parsed.safeTx;
+  const safeTxTypedData = encodedSafeTx
+    ? decodeAbiField(
+        'safeTx',
+        () =>
+          buildSafeTxTypedData({
+            encodedSafeTx,
+            safe: parsed.targetSafe,
+            chainId: options.chainId,
+            domainHash,
+            messageHash,
+          }),
+        location
+      )
     : undefined;
 
   return { result, safeTxTypedData };
