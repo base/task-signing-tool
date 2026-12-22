@@ -5,6 +5,7 @@ import fs from 'fs/promises';
 import { X509Certificate } from 'crypto';
 import { Verifier, toTrustMaterial, toSignedEntity } from '@sigstore/verify';
 import { bundleFromJSON } from '@sigstore/bundle';
+import { TrustedRoot, type CertificateAuthority } from '@sigstore/protobuf-specs';
 import trustedRoot from './config/trusted-root.json';
 import type { TaskOriginRole } from './types';
 import {
@@ -262,68 +263,40 @@ async function validateNormalizedSignatureWithTarball(
     );
   }
 
-  // Prepare trust material with:
-  // 1. Date strings converted to Date objects (required for filtering)
-  // 2. Runtime intermediate CA injected into certificate chain
-  const normalizedTrustedRoot = {
-    ...trustedRoot,
-    tlogs: trustedRoot.tlogs || [],
-    ctlogs: trustedRoot.ctlogs || [],
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    certificateAuthorities: trustedRoot.certificateAuthorities?.map((ca: any) => {
-      // Convert base64 strings to Buffers for all certificates
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const baseCerts = ca.certChain.certificates.map((cert: any) => ({
-        rawBytes: Buffer.from(cert.rawBytes, 'base64'),
-      }));
-
-      // Build the certificate chain: base certs + runtime intermediate + root.
-      const staticInter = new X509Certificate(baseCerts[0].rawBytes);
-      const certChain = [...baseCerts];
-
-      // Only inject bundle CAs if they verify against the pinned static intermediate.
-      const root = new X509Certificate(new Uint8Array(rootCert.rawBytes));
-      if (root.ca && staticInter.verify(root.publicKey)) {
-        const runtime = new X509Certificate(new Uint8Array(runtimeIntermediate.rawBytes));
-        if (runtime.ca && runtime.verify(staticInter.publicKey)) {
-          certChain.push(runtimeIntermediate);
-          certChain.push(rootCert);
+  // Prepare trust material from trusted-root.json (converting base64 certs to Buffers and
+  // ISO timestamps to Dates) and inject the verified runtime intermediate CA into each chain.
+  const parsedTrustedRoot = TrustedRoot.fromJSON(trustedRoot);
+  const normalizedTrustedRoot: TrustedRoot = {
+    ...parsedTrustedRoot,
+    certificateAuthorities: parsedTrustedRoot.certificateAuthorities.map(
+      (ca): CertificateAuthority => {
+        const baseCerts = ca.certChain?.certificates ?? [];
+        if (baseCerts.length === 0) {
+          return ca;
         }
-      }
 
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const normalized: any = {
-        subject: ca.subject,
-        certChain: {
-          certificates: certChain,
-        },
-        validFor: {
-          start: ca.validFor?.start ? new Date(ca.validFor.start) : undefined,
-          end: ca.validFor?.end ? new Date(ca.validFor.end) : undefined,
-        },
-      };
-      if (ca.uri) normalized.uri = ca.uri;
-      return normalized;
-    }),
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    timestampAuthorities: trustedRoot.timestampAuthorities?.map((tsa: any) => {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      const normalized: any = {
-        subject: tsa.subject,
-        uri: tsa.uri,
-        certChain: {
-          // eslint-disable-next-line @typescript-eslint/no-explicit-any
-          certificates: tsa.certChain.certificates.map((cert: any) => ({
-            rawBytes: Buffer.from(cert.rawBytes, 'base64'),
-          })),
-        },
-        validFor: {
-          start: tsa.validFor?.start ? new Date(tsa.validFor.start) : undefined,
-          end: tsa.validFor?.end ? new Date(tsa.validFor.end) : undefined,
-        },
-      };
-      return normalized;
-    }),
+        // Build the certificate chain: base certs + runtime intermediate + root.
+        const staticInter = new X509Certificate(new Uint8Array(baseCerts[0].rawBytes));
+        const certChain = [...baseCerts];
+
+        // Only inject bundle CAs if they verify against the pinned static intermediate.
+        const root = new X509Certificate(new Uint8Array(rootCert.rawBytes));
+        if (root.ca && staticInter.verify(root.publicKey)) {
+          const runtime = new X509Certificate(new Uint8Array(runtimeIntermediate.rawBytes));
+          if (runtime.ca && runtime.verify(staticInter.publicKey)) {
+            certChain.push(runtimeIntermediate);
+            certChain.push(rootCert);
+          }
+        }
+
+        return {
+          ...ca,
+          certChain: {
+            certificates: certChain,
+          },
+        };
+      }
+    ),
   };
 
   // Create trust material from the custom trusted root
