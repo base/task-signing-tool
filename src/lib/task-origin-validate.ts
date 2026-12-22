@@ -14,6 +14,9 @@ import {
   assertWithinDir,
 } from './path-validation';
 
+// Deserialize the static trusted root once (converting base64 certs to Buffers and ISO timestamps to Dates).
+const PARSED_TRUSTED_ROOT: TrustedRoot = TrustedRoot.fromJSON(trustedRoot);
+
 export type TaskOriginVerifyOptions = {
   taskFolderPath: string;
   signatureFile: string;
@@ -263,16 +266,16 @@ async function validateNormalizedSignatureWithTarball(
     );
   }
 
-  // Prepare trust material from trusted-root.json (converting base64 certs to Buffers and
-  // ISO timestamps to Dates) and inject the verified runtime intermediate CA into each chain.
-  const parsedTrustedRoot = TrustedRoot.fromJSON(trustedRoot);
+  // Inject the verified runtime intermediate CA into each pinned certificate authority chain.
   const normalizedTrustedRoot: TrustedRoot = {
-    ...parsedTrustedRoot,
-    certificateAuthorities: parsedTrustedRoot.certificateAuthorities.map(
+    ...PARSED_TRUSTED_ROOT,
+    certificateAuthorities: PARSED_TRUSTED_ROOT.certificateAuthorities.map(
       (ca): CertificateAuthority => {
-        const baseCerts = ca.certChain?.certificates ?? [];
-        if (baseCerts.length === 0) {
-          return ca;
+        const baseCerts = ca.certChain?.certificates;
+        if (!baseCerts || baseCerts.length === 0) {
+          throw new Error(
+            'Invalid trusted root: certificate authority is missing certificates in certChain'
+          );
         }
 
         // Build the certificate chain: base certs + runtime intermediate + root.
