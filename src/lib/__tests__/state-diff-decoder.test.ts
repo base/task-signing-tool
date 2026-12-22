@@ -502,6 +502,28 @@ describe('storage slot resolution', () => {
         stateOverrides: [{ contractAddress: COBALT_SENDER, overrides: [] }],
       }).result.stateChanges[0].changes[0].description
     ).toBe('Sets an approval for this transaction');
+    const withDiffAddress = decodeFixture({
+      ...baseInput,
+      accesses: [
+        ...(baseInput.accesses ?? []),
+        {
+          account: COBALT_SENDER,
+          storageAccesses: [
+            {
+              account: COBALT_SENDER,
+              slot: slot(0),
+              isWrite: true,
+              previousValue: slot(0),
+              newValue: slot(1),
+            },
+          ],
+        },
+      ],
+    });
+    const safeChanges = withDiffAddress.result.stateChanges.find(
+      change => change.address === CHECKSUM_SAFE
+    );
+    expect(safeChanges?.changes[0].description).toBe('Sets an approval for this transaction');
   });
 
   it('labels unpacked and packed dynamic array elements and clamps using observed array length', () => {

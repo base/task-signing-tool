@@ -98,8 +98,15 @@ type SlotResolutionCtx = {
   slotValues?: Map<Hex, Hex>;
 };
 
-export type ResolvedContractsConfig = {
+declare const resolvedContractsConfigBrand: unique symbol;
+
+type InternalResolvedContractsConfig = {
+  readonly [resolvedContractsConfigBrand]: true;
   readonly contracts: Readonly<Record<string, Readonly<Record<string, ContractCfg>>>>;
+};
+
+export type ResolvedContractsConfig = {
+  readonly [resolvedContractsConfigBrand]: true;
 };
 
 export type DecodeStateDiffOptions = {
@@ -115,7 +122,7 @@ export type DecodedStateDiffResult = {
   safeTxTypedData?: SafeTxTypedData;
 };
 
-let cachedBundledConfig: ResolvedContractsConfig | null = null;
+let cachedBundledConfig: InternalResolvedContractsConfig | null = null;
 
 function normalizeHex(hex: string): Hex {
   const h = (hex || '').toLowerCase();
@@ -194,12 +201,12 @@ export function resolveContractsConfig(rawConfig: unknown): ResolvedContractsCon
     }
   }
 
-  return out;
+  return out as InternalResolvedContractsConfig;
 }
 
-function loadBundledContractsConfig(): ResolvedContractsConfig {
+function loadBundledContractsConfig(): InternalResolvedContractsConfig {
   if (!cachedBundledConfig) {
-    cachedBundledConfig = resolveContractsConfig(contractsCfg);
+    cachedBundledConfig = resolveContractsConfig(contractsCfg) as InternalResolvedContractsConfig;
   }
   return cachedBundledConfig;
 }
@@ -370,7 +377,7 @@ function buildDiffsMap(
 }
 
 function convertOverridesToJSON(
-  cfg: ResolvedContractsConfig,
+  cfg: InternalResolvedContractsConfig,
   chainId: string,
   overrides: readonly StateOverrideDecoded[],
   parentMap: Map<Hex, Hex>,
@@ -429,7 +436,7 @@ function convertOverridesToJSON(
 }
 
 function convertDiffsToJSON(
-  cfg: ResolvedContractsConfig,
+  cfg: InternalResolvedContractsConfig,
   chainId: string,
   diffs: AccountStorageDiff[],
   parentMap: Map<Hex, Hex>,
@@ -462,7 +469,7 @@ function convertDiffsToJSON(
 }
 
 function extractBalanceChanges(
-  cfg: ResolvedContractsConfig,
+  cfg: InternalResolvedContractsConfig,
   chainId: string,
   decoded: readonly Pick<
     VmSafeAccountAccess,
@@ -652,7 +659,8 @@ export function decodeStateDiffFile(
   const payload = decodeOverrides(parsed.overrides);
   const decodedDiff = decodeStateDiff(parsed.stateDiff);
   const parentMap = buildParentMap(decodePreimages(parsed.preimages));
-  const config = options.config ?? loadBundledContractsConfig();
+  const config =
+    (options.config as InternalResolvedContractsConfig | undefined) ?? loadBundledContractsConfig();
   const diffs = Array.from(buildDiffsMap(decodedDiff).values());
   const balanceChanges = extractBalanceChanges(config, options.chainId, decodedDiff);
   const mappingKeys = collectMappingKeys(payload, diffs);
