@@ -1,11 +1,15 @@
-import { isAddress, type Hex } from 'viem';
+import { isAddress, maxUint256, type Hex } from 'viem';
 import { z } from 'zod';
 import contractsCfg from './config/contracts.json';
 
-export const CHAIN_ID_REGEX = /^[1-9]\d*$/;
+const CHAIN_ID_REGEX = /^[1-9]\d*$/;
 const HEX_32_REGEX = /^0x[0-9a-fA-F]{64}$/;
 const LAYOUT_NAME_REGEX = /^[A-Za-z_][A-Za-z0-9_-]*$/;
 const STORAGE_LAYOUT_REF_REGEX = /^\{\{storageLayouts\.([A-Za-z_][A-Za-z0-9_-]*)\}\}$/;
+
+export function isValidChainId(value: string): boolean {
+  return CHAIN_ID_REGEX.test(value) && BigInt(value) <= maxUint256;
+}
 
 const SlotElementsCfgSchema = z
   .object({
@@ -36,20 +40,62 @@ const SlotMapSchema = z.record(
   SlotCfgSchema
 );
 
+type ZodIssue = z.ZodError['issues'][number];
+
+function flattenZodIssues(
+  issues: readonly ZodIssue[],
+  prefix: PropertyKey[] = []
+): Array<{ path: PropertyKey[]; message: string }> {
+  const out: Array<{ path: PropertyKey[]; message: string }> = [];
+  for (const issue of issues) {
+    const path = [...prefix, ...issue.path];
+    if (issue.code === 'invalid_key') {
+      out.push(...flattenZodIssues(issue.issues, path));
+    } else {
+      out.push({ path, message: issue.message });
+    }
+  }
+  return out;
+}
+
+type ParsedSlots =
+  | { readonly kind: 'ref'; readonly layoutName: string }
+  | { readonly kind: 'inline'; readonly slots: Record<string, SlotCfg> };
+
+const RawSlotsSchema = z.unknown().transform((val, ctx): ParsedSlots | undefined => {
+  if (val === undefined) return undefined;
+  if (typeof val === 'string') {
+    const match = val.match(STORAGE_LAYOUT_REF_REGEX);
+    if (!match) {
+      ctx.addIssue({
+        code: 'custom',
+        message: 'Invalid slots reference: must match "{{storageLayouts.<name>}}"',
+      });
+      return z.NEVER;
+    }
+    return { kind: 'ref', layoutName: match[1] };
+  }
+  if (typeof val === 'object' && val !== null && !Array.isArray(val)) {
+    const parsed = SlotMapSchema.safeParse(val);
+    if (!parsed.success) {
+      for (const issue of flattenZodIssues(parsed.error.issues)) {
+        ctx.addIssue({ code: 'custom', path: issue.path, message: issue.message });
+      }
+      return z.NEVER;
+    }
+    return { kind: 'inline', slots: parsed.data };
+  }
+  ctx.addIssue({
+    code: 'custom',
+    message: 'Expected a "{{storageLayouts.<name>}}" reference or a slot map object',
+  });
+  return z.NEVER;
+});
+
 const RawContractCfgSchema = z
   .object({
     name: z.string().min(1),
-    slots: z
-      .union([
-        z
-          .string()
-          .regex(
-            STORAGE_LAYOUT_REF_REGEX,
-            'Invalid slots reference: must match "{{storageLayouts.<name>}}"'
-          ),
-        SlotMapSchema,
-      ])
-      .optional(),
+    slots: RawSlotsSchema.optional(),
   })
   .strict();
 
@@ -79,7 +125,10 @@ const ContractsConfigSchema = z
     contracts: z.record(
       z
         .string()
-        .regex(CHAIN_ID_REGEX, 'Chain ID must be a positive numeric string without leading zeros'),
+        .refine(
+          isValidChainId,
+          'Chain ID must be a positive uint256 decimal string without leading zeros'
+        ),
       z.record(
         z
           .string()
@@ -109,18 +158,17 @@ const ContractsConfigSchema = z
     for (const [chainId, contracts] of Object.entries(data.contracts)) {
       checkDuplicateLowerKeys(contracts, ['contracts', chainId], 'contract address', ctx);
       for (const [addr, def] of Object.entries(contracts)) {
-        if (typeof def.slots === 'string') {
-          const layoutName = def.slots.match(STORAGE_LAYOUT_REF_REGEX)?.[1];
-          if (!layoutName || !Object.hasOwn(data.storageLayouts, layoutName)) {
+        if (def.slots?.kind === 'ref') {
+          if (!Object.hasOwn(data.storageLayouts, def.slots.layoutName)) {
             ctx.addIssue({
               code: 'custom',
               path: ['contracts', chainId, addr, 'slots'],
-              message: `Missing storageLayouts.${layoutName ?? def.slots} for ${addr} on ${chainId}`,
+              message: `Missing storageLayouts.${def.slots.layoutName} for ${addr} on ${chainId}`,
             });
           }
-        } else if (def.slots) {
+        } else if (def.slots?.kind === 'inline') {
           checkDuplicateLowerKeys(
-            def.slots,
+            def.slots.slots,
             ['contracts', chainId, addr, 'slots'],
             'slot key',
             ctx
@@ -129,38 +177,6 @@ const ContractsConfigSchema = z
       }
     }
   });
-
-function formatIssueList(
-  issues: readonly z.core.$ZodIssue[],
-  prefix: PropertyKey[] = []
-): string[] {
-  const out: string[] = [];
-  for (const issue of issues) {
-    const path = [...prefix, ...issue.path];
-    if (issue.code === 'invalid_key') {
-      out.push(...formatIssueList(issue.issues, path));
-      continue;
-    }
-    if (issue.code === 'invalid_union') {
-      const relevant = issue.errors.filter(
-        branch =>
-          !(branch.length === 1 && branch[0].code === 'invalid_type' && branch[0].path.length === 0)
-      );
-      if (relevant.length > 0) {
-        for (const branch of relevant) {
-          out.push(...formatIssueList(branch, path));
-        }
-        continue;
-      }
-      out.push(
-        `${path.map(String).join('.') || '<root>'}: Expected a "{{storageLayouts.<name>}}" reference or a slot map object`
-      );
-      continue;
-    }
-    out.push(`${path.map(String).join('.') || '<root>'}: ${issue.message}`);
-  }
-  return out;
-}
 
 export type SlotElementsCfg = Readonly<z.infer<typeof SlotElementsCfgSchema>>;
 export type SlotCfg = Readonly<Omit<z.infer<typeof SlotCfgSchema>, 'elements'>> & {
@@ -171,19 +187,7 @@ export type ContractCfg = {
   readonly slots: ReadonlyMap<Hex, SlotCfg>;
 };
 
-const resolvedContractsConfigBrand: unique symbol = Symbol('resolvedContractsConfig');
-
-export type ResolvedContractsConfig = {
-  readonly [resolvedContractsConfigBrand]: true;
-};
-
-type InternalResolvedContractsConfig = ResolvedContractsConfig & {
-  readonly contracts: ReadonlyMap<string, ReadonlyMap<string, ContractCfg>>;
-};
-
 const EMPTY_SLOTS: ReadonlyMap<Hex, SlotCfg> = new Map();
-
-let cachedBundledConfig: ResolvedContractsConfig | null = null;
 
 function normalizeSlotMap(slots: Record<string, SlotCfg>): ReadonlyMap<Hex, SlotCfg> {
   const normalized = new Map<Hex, SlotCfg>();
@@ -193,40 +197,61 @@ function normalizeSlotMap(slots: Record<string, SlotCfg>): ReadonlyMap<Hex, Slot
   return normalized;
 }
 
-export function resolveContractsConfig(rawConfig: unknown): ResolvedContractsConfig {
-  const validated = ContractsConfigSchema.safeParse(rawConfig);
-  if (!validated.success) {
-    const details = formatIssueList(validated.error.issues).join('; ');
-    throw new Error(`Invalid contracts.json: ${details}`, { cause: validated.error });
+export class ResolvedContractsConfig {
+  readonly #contracts: ReadonlyMap<string, ReadonlyMap<string, ContractCfg>>;
+
+  private constructor(contracts: ReadonlyMap<string, ReadonlyMap<string, ContractCfg>>) {
+    this.#contracts = contracts;
   }
 
-  const parsed = validated.data;
-  const normalizedLayouts = new Map<string, ReadonlyMap<Hex, SlotCfg>>();
-  for (const [layoutName, slots] of Object.entries(parsed.storageLayouts)) {
-    normalizedLayouts.set(layoutName, normalizeSlotMap(slots));
-  }
-
-  const contractsByChain = new Map<string, ReadonlyMap<string, ContractCfg>>();
-  for (const [chainId, contracts] of Object.entries(parsed.contracts)) {
-    const chainMap = new Map<string, ContractCfg>();
-    for (const [addr, def] of Object.entries(contracts)) {
-      let slots: ReadonlyMap<Hex, SlotCfg> = EMPTY_SLOTS;
-      if (typeof def.slots === 'string') {
-        const match = def.slots.match(STORAGE_LAYOUT_REF_REGEX);
-        slots = normalizedLayouts.get(match![1]) ?? EMPTY_SLOTS;
-      } else if (def.slots) {
-        slots = normalizeSlotMap(def.slots);
-      }
-      chainMap.set(addr.toLowerCase(), { name: def.name, slots });
+  static fromRaw(rawConfig: unknown): ResolvedContractsConfig {
+    const validated = ContractsConfigSchema.safeParse(rawConfig);
+    if (!validated.success) {
+      const details = flattenZodIssues(validated.error.issues)
+        .map(issue => `${issue.path.map(String).join('.') || '<root>'}: ${issue.message}`)
+        .join('; ');
+      throw new Error(`Invalid contracts.json: ${details}`, { cause: validated.error });
     }
-    contractsByChain.set(chainId, chainMap);
+
+    const parsed = validated.data;
+    const normalizedLayouts = new Map<string, ReadonlyMap<Hex, SlotCfg>>();
+    for (const [layoutName, slots] of Object.entries(parsed.storageLayouts)) {
+      normalizedLayouts.set(layoutName, normalizeSlotMap(slots));
+    }
+
+    const contractsByChain = new Map<string, ReadonlyMap<string, ContractCfg>>();
+    for (const [chainId, contracts] of Object.entries(parsed.contracts)) {
+      const chainMap = new Map<string, ContractCfg>();
+      for (const [addr, def] of Object.entries(contracts)) {
+        let slots: ReadonlyMap<Hex, SlotCfg> = EMPTY_SLOTS;
+        if (def.slots?.kind === 'ref') {
+          const layout = normalizedLayouts.get(def.slots.layoutName);
+          if (!layout) {
+            throw new Error(
+              `Missing storageLayouts.${def.slots.layoutName} for ${addr} on ${chainId}`
+            );
+          }
+          slots = layout;
+        } else if (def.slots?.kind === 'inline') {
+          slots = normalizeSlotMap(def.slots.slots);
+        }
+        chainMap.set(addr.toLowerCase(), { name: def.name, slots });
+      }
+      contractsByChain.set(chainId, chainMap);
+    }
+
+    return new ResolvedContractsConfig(contractsByChain);
   }
 
-  const resolved: InternalResolvedContractsConfig = {
-    [resolvedContractsConfigBrand]: true,
-    contracts: contractsByChain,
-  };
-  return resolved;
+  lookup(chainId: string, address: string): ContractCfg | undefined {
+    return this.#contracts.get(chainId)?.get(address.toLowerCase());
+  }
+}
+
+let cachedBundledConfig: ResolvedContractsConfig | null = null;
+
+export function resolveContractsConfig(rawConfig: unknown): ResolvedContractsConfig {
+  return ResolvedContractsConfig.fromRaw(rawConfig);
 }
 
 export function loadBundledContractsConfig(): ResolvedContractsConfig {
@@ -241,7 +266,5 @@ export function lookupContract(
   chainId: string,
   address: string
 ): ContractCfg | undefined {
-  return (config as InternalResolvedContractsConfig).contracts
-    .get(chainId)
-    ?.get(address.toLowerCase());
+  return config.lookup(chainId, address);
 }

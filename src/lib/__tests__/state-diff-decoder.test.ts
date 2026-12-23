@@ -1,5 +1,5 @@
 import { describe, expect, it } from '@jest/globals';
-import { type Address, encodeAbiParameters, type Hex, parseAbiParameters } from 'viem';
+import { type Address, encodeAbiParameters, type Hex, maxUint256, parseAbiParameters } from 'viem';
 import { hashSafeTxTypedData } from '../safe-typed-data';
 import {
   decodeStateDiffFile,
@@ -860,7 +860,8 @@ describe('schema validation, ABI error context, merging, and deterministic sorti
     ] as const) {
       expect(() => decodeStateDiffFile({ ...valid, ...patch }, baseOpts)).toThrow(pattern);
     }
-    for (const badChainId of ['', '0', '01', '0x1', 'mainnet']) {
+    const overflowChainId = (maxUint256 + BigInt(1)).toString();
+    for (const badChainId of ['', '0', '01', '0x1', 'mainnet', overflowChainId]) {
       expect(() => decodeStateDiffFile(valid, { ...baseOpts, chainId: badChainId })).toThrow(
         /Invalid chainId/
       );
@@ -910,6 +911,33 @@ describe('schema validation, ABI error context, merging, and deterministic sorti
 
     expect(thrown?.message).toMatch(/does not hash to the domain\/message hashes being signed/);
     expect(thrown?.message).not.toMatch(/Failed to decode/);
+  });
+
+  it('rejects chainId > maxUint256 as Invalid chainId rather than mislabeling safeTx decode', () => {
+    const encodedSafeTx = encodeAbiParameters(SAFE_TX_ABI, [
+      {
+        to: OTHER_ADDR,
+        value: BigInt(0),
+        data: '0x1234',
+        operation: 0,
+        safeTxGas: BigInt(0),
+        baseGas: BigInt(0),
+        gasPrice: BigInt(0),
+        gasToken: ZERO_ADDR,
+        refundReceiver: ZERO_ADDR,
+        nonce: BigInt(1),
+      },
+    ]);
+    const overflowChainId = (maxUint256 + BigInt(1)).toString();
+    expect(() =>
+      decodeStateDiffFile(buildStateDiffPayload({ safeTx: encodedSafeTx }), {
+        cmd: 'forge script Test',
+        ledgerId: 0,
+        rpcUrl: 'https://eth.example',
+        chainId: overflowChainId,
+        config: buildTestConfig(),
+      })
+    ).toThrow(/Invalid chainId/);
   });
 
   it('merges duplicate contract override entries with last-write-wins semantics', () => {

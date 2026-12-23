@@ -4,6 +4,7 @@ import {
   buildSafeTxTypedData,
   hashSafeTxTypedData,
   SafeTxTypedDataSchema,
+  SafeTxDecodeError,
   safeTxTypedDataMatches,
   toEip712Json,
   type SafeTxTypedData,
@@ -140,6 +141,37 @@ describe('buildSafeTxTypedData', () => {
         messageHash,
       })
     ).toThrow(/does not hash/);
+  });
+
+  it('throws SafeTxDecodeError only on ABI decode failure, not on hash mismatch', () => {
+    let decodeErr: unknown;
+    try {
+      buildSafeTxTypedData({
+        encodedSafeTx: '0xdeadbeef',
+        safe: SAFE,
+        chainId: '8453',
+        domainHash,
+        messageHash,
+      });
+    } catch (err) {
+      decodeErr = err;
+    }
+    expect(decodeErr).toBeInstanceOf(SafeTxDecodeError);
+
+    let mismatchErr: unknown;
+    try {
+      buildSafeTxTypedData({
+        encodedSafeTx,
+        safe: SAFE,
+        chainId: '1',
+        domainHash,
+        messageHash,
+      });
+    } catch (err) {
+      mismatchErr = err;
+    }
+    expect(mismatchErr).toBeInstanceOf(Error);
+    expect(mismatchErr).not.toBeInstanceOf(SafeTxDecodeError);
   });
 });
 

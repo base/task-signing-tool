@@ -1,5 +1,4 @@
 import {
-  BaseError,
   decodeAbiParameters,
   encodeAbiParameters,
   getAddress,
@@ -10,7 +9,7 @@ import {
 import { z } from 'zod';
 import { AddressSchema } from './config-schemas';
 import {
-  CHAIN_ID_REGEX,
+  isValidChainId,
   loadBundledContractsConfig,
   lookupContract,
   resolveContractsConfig,
@@ -18,7 +17,7 @@ import {
   type ResolvedContractsConfig,
   type SlotCfg,
 } from './contracts-config';
-import { buildSafeTxTypedData, type SafeTxTypedData } from './safe-typed-data';
+import { buildSafeTxTypedData, SafeTxDecodeError, type SafeTxTypedData } from './safe-typed-data';
 import type { BalanceChange, StateChange, StateOverride, TaskConfig } from './types/index';
 
 export { resolveContractsConfig, type ResolvedContractsConfig };
@@ -607,9 +606,9 @@ export function decodeStateDiffFile(
   raw: unknown,
   options: DecodeStateDiffOptions
 ): DecodedStateDiffResult {
-  if (!CHAIN_ID_REGEX.test(options.chainId)) {
+  if (!isValidChainId(options.chainId)) {
     throw new Error(
-      `Invalid chainId "${options.chainId}": must be a positive numeric string without leading zeros`
+      `Invalid chainId "${options.chainId}": must be a positive uint256 decimal string without leading zeros`
     );
   }
   const location = options.sourcePath ? ` at ${options.sourcePath}` : '';
@@ -669,10 +668,10 @@ export function decodeStateDiffFile(
         messageHash,
       });
     } catch (err: unknown) {
-      if (err instanceof BaseError) {
+      if (err instanceof SafeTxDecodeError) {
         throw new Error(
           `Failed to decode stateDiff.json field "safeTx"${location}: ${err.message}`,
-          { cause: err }
+          { cause: err.cause ?? err }
         );
       }
       throw err;

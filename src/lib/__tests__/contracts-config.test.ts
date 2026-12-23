@@ -1,5 +1,5 @@
 import { describe, expect, it } from '@jest/globals';
-import type { Address, Hex } from 'viem';
+import { maxUint256, type Address, type Hex } from 'viem';
 import {
   loadBundledContractsConfig,
   lookupContract,
@@ -50,7 +50,7 @@ describe('contracts-config', () => {
       /^Invalid contracts\.json: storageLayouts:/
     );
 
-    for (const badChainId of ['not-a-chain', '0', '01']) {
+    for (const badChainId of ['not-a-chain', '0', '01', (maxUint256 + BigInt(1)).toString()]) {
       expect(() =>
         resolveContractsConfig({ contracts: { [badChainId]: {} }, storageLayouts: {} })
       ).toThrow(/^Invalid contracts\.json: contracts\..*: Chain ID/);
@@ -83,6 +83,31 @@ describe('contracts-config', () => {
       })
     ).toThrow(
       /^Invalid contracts\.json: contracts\.1\..*\.slots: Expected a "\{\{storageLayouts\.<name>\}\}" reference or a slot map object$/
+    );
+
+    expect(() =>
+      resolveContractsConfig({
+        contracts: { '1': { [PROTOCOL_ADDR]: { name: 'NullSlots', slots: null } } },
+        storageLayouts: {},
+      })
+    ).toThrow(
+      /^Invalid contracts\.json: contracts\.1\..*\.slots: Expected a "\{\{storageLayouts\.<name>\}\}" reference or a slot map object$/
+    );
+
+    expect(() =>
+      resolveContractsConfig({
+        contracts: {
+          '1': {
+            [PROTOCOL_ADDR]: {
+              name: 'BadSlotField',
+              slots: { [slot(1)]: { ...slotCfg('bad'), summary: 123 } },
+            },
+          },
+        },
+        storageLayouts: {},
+      })
+    ).toThrow(
+      new RegExp(`^Invalid contracts\\.json: contracts\\.1\\..*\\.slots\\.${slot(1)}\\.summary:`)
     );
   });
 
