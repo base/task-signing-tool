@@ -10,7 +10,12 @@ import { assertRealPathWithinDir, assertWithinDir } from './path-validation';
 import { parsePositiveHexQuantity, rpcRequest, validateHttpRpcUrl } from './rpc';
 import type { SafeTxTypedData } from './safe-typed-data';
 import { decodeStateDiffFile } from './state-diff-decoder';
-import { runCommand as runSubprocess, tailOutput, type RunCommandResult } from './subprocess';
+import {
+  runCommand as runSubprocess,
+  tailOutput,
+  type RunCommandResult,
+  type SubprocessEnv,
+} from './subprocess';
 import type { TaskConfig } from './types/index';
 
 const activeSimulationsKey = Symbol.for('task-signing-tool.activeSimulations');
@@ -37,6 +42,19 @@ export class SimulationInProgressError extends Error {
 
 const FORGE_TIMEOUT_MS = 120_000;
 const RPC_TIMEOUT_MS = 10_000;
+
+const FORGE_SUBPROCESS_ALLOW_ENV_KEYS = [
+  // Non-secret mise toolchain paths/trust/offline options (excludes MISE_GITHUB_TOKEN, MISE_HTTP_AUTH, MISE_ENV)
+  'MISE_DATA_DIR',
+  'MISE_CONFIG_DIR',
+  'MISE_CACHE_DIR',
+  'MISE_STATE_DIR',
+  'MISE_GLOBAL_CONFIG_FILE',
+  'MISE_GLOBAL_CONFIG_ROOT',
+  'MISE_TRUSTED_CONFIG_PATHS',
+  'MISE_SHIMS_DIR',
+  'MISE_OFFLINE',
+] as const;
 
 export class StateDiffClient {
   private readonly ledgerId: number;
@@ -87,14 +105,14 @@ export class StateDiffClient {
       const cmd = formatForgeCommand(parsedCmd);
       console.log(`🔧 Running forge in ${realWorkdir}: ${cmd}`);
 
-      const spawnEnv = { ...process.env, ...parsedCmd.env, RECORD_STATE_DIFF: 'true' };
+      const envOverrides = { ...parsedCmd.env, RECORD_STATE_DIFF: 'true' };
 
       const { stdout, stderr, stdoutTruncated, code, signal } = await this.runCommand(
         parsedCmd.command,
         parsedCmd.args,
         realWorkdir,
         FORGE_TIMEOUT_MS,
-        spawnEnv,
+        envOverrides,
         options?.signal
       );
       if (code !== 0) {
@@ -158,10 +176,18 @@ export class StateDiffClient {
     args: string[],
     cwd: string,
     timeoutMs: number,
-    env: NodeJS.ProcessEnv,
+    envOverrides: SubprocessEnv,
     signal?: AbortSignal
   ): Promise<RunCommandResult> {
-    return runSubprocess({ command, args, cwd, timeoutMs, env, signal });
+    return runSubprocess({
+      command,
+      args,
+      cwd,
+      timeoutMs,
+      allowEnvKeys: FORGE_SUBPROCESS_ALLOW_ENV_KEYS,
+      envOverrides,
+      signal,
+    });
   }
 
   private async fetchChainId(rpcUrl: string, signal?: AbortSignal): Promise<string> {
