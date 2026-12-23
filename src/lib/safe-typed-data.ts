@@ -174,6 +174,13 @@ export function safeTxTypedDataMatches(
   );
 }
 
+export class SafeTxDecodeError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = 'SafeTxDecodeError';
+  }
+}
+
 /**
  * Decodes the `safeTx` field of stateDiff.json (hex-encoded `abi.encode(SafeTx)` struct) and
  * builds typed data for `safe` on `chainId`. Tries the Safe >= 1.3.0 domain first, then the
@@ -186,10 +193,16 @@ export function buildSafeTxTypedData(params: {
   domainHash: string;
   messageHash: string;
 }): SafeTxTypedData {
-  const [tx] = decodeAbiParameters(
-    [{ type: 'tuple', components: SAFE_TX_TYPE.map(f => ({ ...f })) }],
-    params.encodedSafeTx as Hex
-  );
+  let tx;
+  try {
+    [tx] = decodeAbiParameters(
+      [{ type: 'tuple', components: SAFE_TX_TYPE.map(f => ({ ...f })) }],
+      params.encodedSafeTx as Hex
+    );
+  } catch (err: unknown) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new SafeTxDecodeError(detail, { cause: err });
+  }
 
   const message: SafeTxTypedData['message'] = {
     to: getAddress(tx.to),
