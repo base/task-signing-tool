@@ -83,6 +83,7 @@ export const UpgradeSelection: React.FC<UpgradeSelectionProps> = ({ onSelect }) 
         </div>
         <p className="mb-4 text-sm font-medium text-[var(--cds-text-primary)]">{error}</p>
         <button
+          type="button"
           onClick={fetchUpgrades}
           className="text-sm font-semibold text-[var(--cds-primary)] hover:underline focus:outline-none focus-visible:underline cursor-pointer"
         >
@@ -128,12 +129,7 @@ export const UpgradeSelection: React.FC<UpgradeSelectionProps> = ({ onSelect }) 
           const isExpanded = !!expandedCards[optionKey];
 
           return (
-            <Card
-              key={optionKey}
-              interactive
-              onClick={() => onSelect(option)}
-              className="relative group"
-            >
+            <Card key={optionKey} interactive className="group">
               <div className="flex items-start justify-between gap-6">
                 <div className="flex-1 min-w-0">
                   <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 mb-2">
@@ -158,12 +154,19 @@ export const UpgradeSelection: React.FC<UpgradeSelectionProps> = ({ onSelect }) 
                     </span>
                   </div>
 
-                  <h3 className="text-lg font-semibold text-[var(--cds-text-primary)] mb-2 truncate">
-                    {option.name}
+                  <h3 className="text-lg font-semibold text-[var(--cds-text-primary)] mb-2">
+                    <button
+                      type="button"
+                      data-card-action
+                      onClick={() => onSelect(option)}
+                      className="block w-full text-left cursor-pointer focus:outline-none after:absolute after:inset-0"
+                    >
+                      <span className="block truncate">{option.name}</span>
+                    </button>
                   </h3>
 
                   <div
-                    className={`text-sm text-[var(--cds-text-secondary)] ${
+                    className={`text-sm text-[var(--cds-text-secondary)] [&_a]:relative [&_a]:z-10 ${
                       !isExpanded ? 'line-clamp-2' : ''
                     }`}
                   >
@@ -172,11 +175,12 @@ export const UpgradeSelection: React.FC<UpgradeSelectionProps> = ({ onSelect }) 
 
                   {option.description.length > 150 && (
                     <button
-                      onClick={e => {
-                        e.stopPropagation();
+                      type="button"
+                      aria-expanded={isExpanded}
+                      onClick={() => {
                         setExpandedCards(prev => ({ ...prev, [optionKey]: !isExpanded }));
                       }}
-                      className="mt-2 text-xs font-medium text-[var(--cds-primary)] hover:text-[var(--cds-primary-hover)] focus:outline-none focus-visible:underline cursor-pointer"
+                      className="relative z-10 mt-2 text-xs font-medium text-[var(--cds-primary)] hover:text-[var(--cds-primary-hover)] focus:outline-none focus-visible:underline cursor-pointer"
                     >
                       {isExpanded ? 'Show less' : 'Show more'}
                     </button>

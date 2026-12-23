@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useId, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -154,6 +154,7 @@ export const ValidationResults: React.FC<ValidationResultsProps> = ({
 }) => {
   const [currentIndex, setCurrentIndex] = useState(0);
   const [isResultModalOpen, setIsResultModalOpen] = useState(false);
+  const resultModalTitleId = useId();
 
   const {
     error,
@@ -371,7 +372,11 @@ export const ValidationResults: React.FC<ValidationResultsProps> = ({
         )}
       </Card>
 
-      <Modal isOpen={isResultModalOpen} onClose={() => setIsResultModalOpen(false)}>
+      <Modal
+        isOpen={isResultModalOpen}
+        onClose={() => setIsResultModalOpen(false)}
+        aria-labelledby={resultModalTitleId}
+      >
         <div className="flex flex-col items-center text-center p-4">
           <div className="mb-4 flex items-center justify-center gap-3">
             <div
@@ -382,6 +387,7 @@ export const ValidationResults: React.FC<ValidationResultsProps> = ({
               {blockingErrorsExist ? <XCircle size={24} /> : <CheckCircle size={24} />}
             </div>
             <h3
+              id={resultModalTitleId}
               className={`text-2xl font-bold ${
                 blockingErrorsExist ? 'text-red-700' : 'text-[var(--cds-text-primary)]'
               }`}

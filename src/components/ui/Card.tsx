@@ -18,7 +18,7 @@ export const Card = ({
     'bg-[var(--cds-surface)] border rounded-2xl transition-all duration-200 overflow-hidden';
 
   const interactiveStyles = interactive
-    ? 'cursor-pointer hover:shadow-md hover:border-[var(--cds-text-secondary)] hover:-translate-y-0.5'
+    ? 'relative cursor-pointer hover:shadow-md hover:border-[var(--cds-text-secondary)] hover:-translate-y-0.5 has-[[data-card-action]:focus-visible]:ring-2 has-[[data-card-action]:focus-visible]:ring-[var(--cds-primary)] has-[[data-card-action]:focus-visible]:ring-offset-2'
     : 'shadow-sm';
 
   const selectedStyles = selected
