@@ -280,157 +280,6 @@ describe('contracts.json config resolution', () => {
       changes: [{ description: 'Demo slot' }],
     });
   });
-
-  it('rejects malformed contracts config, non-canonical chain IDs, and bad keys', () => {
-    expect(() => resolveContractsConfig({ contracts: {}, storageLayouts: 'bad' })).toThrow();
-    for (const badChainId of ['not-a-chain', '0', '01']) {
-      expect(() =>
-        resolveContractsConfig({ contracts: { [badChainId]: {} }, storageLayouts: {} })
-      ).toThrow(/Chain ID/);
-    }
-    for (const badAddress of ['0x1234', '0x9855054731540a48b28990b63dcf4f33d8ae46A1']) {
-      expect(() =>
-        resolveContractsConfig({
-          contracts: { '1': { [badAddress]: { name: 'BadAddress', slots: {} } } },
-          storageLayouts: {},
-        })
-      ).toThrow(/Contract address/);
-    }
-    expect(() =>
-      resolveContractsConfig({
-        contracts: {
-          '1': {
-            [PROTOCOL_ADDR]: { name: 'BadSlotKey', slots: { '0x1234': slotCfg('bad') } },
-          },
-        },
-        storageLayouts: {},
-      })
-    ).toThrow(/Slot key/);
-  });
-
-  it('rejects invalid template syntax, missing layouts, prototype keys, unknown keys, and case collisions', () => {
-    const addrLower = '0x00000000000000000000000000000000000000aa';
-    const addrUpper = '0x00000000000000000000000000000000000000AA';
-
-    expect(() =>
-      resolveContractsConfig({
-        contracts: { '1': { [PROTOCOL_ADDR]: { name: 'A', slots: '{{other.foo}}' } } },
-        storageLayouts: {},
-      })
-    ).toThrow(/Invalid slots reference/);
-
-    expect(() =>
-      resolveContractsConfig({
-        contracts: { '1': { [PROTOCOL_ADDR]: { name: 'A', slots: '{{storageLayouts.missing}}' } } },
-        storageLayouts: {},
-      })
-    ).toThrow(/Missing storageLayouts\.missing/);
-
-    expect(() =>
-      resolveContractsConfig({
-        contracts: {
-          '1': { [PROTOCOL_ADDR]: { name: 'A', slots: '{{storageLayouts.toString}}' } },
-        },
-        storageLayouts: {},
-      })
-    ).toThrow(/Missing storageLayouts\.toString/);
-
-    expect(() =>
-      resolveContractsConfig(JSON.parse('{"contracts":{},"storageLayouts":{"__proto__":{}}}'))
-    ).toThrow(/__proto__/);
-
-    expect(() =>
-      resolveContractsConfig(JSON.parse('{"contracts":{"__proto__":{}},"storageLayouts":{}}'))
-    ).toThrow(/__proto__/);
-
-    expect(() =>
-      resolveContractsConfig({
-        contracts: {},
-        storageLayouts: { constructor: {} },
-      })
-    ).toThrow(/reserved/i);
-
-    expect(() =>
-      resolveContractsConfig({
-        contracts: {},
-        storageLayouts: { 'bad}}name': {} },
-      })
-    ).toThrow(/Layout name/);
-
-    expect(() =>
-      resolveContractsConfig({
-        contracts: {
-          '1': { [PROTOCOL_ADDR]: { name: 'A', slots: '{{storageLayouts.__proto__}}' } },
-        },
-        storageLayouts: {},
-      })
-    ).toThrow(/Missing storageLayouts\.__proto__/);
-
-    expect(() =>
-      resolveContractsConfig({
-        contracts: {},
-        storageLayouts: { demo: { [slot(1)]: { ...slotCfg('typo'), allowDifferences: true } } },
-      })
-    ).toThrow();
-
-    expect(() =>
-      resolveContractsConfig({ contracts: {}, storageLayouts: {}, extraRootKey: true })
-    ).toThrow();
-
-    expect(() =>
-      resolveContractsConfig({
-        contracts: {
-          '1': {
-            [addrLower]: { name: 'First', slots: {} },
-            [addrUpper]: { name: 'Second', slots: {} },
-          },
-        },
-        storageLayouts: {},
-      })
-    ).toThrow(/Duplicate contract address/);
-
-    expect(() =>
-      resolveContractsConfig({
-        contracts: {},
-        storageLayouts: {
-          demo: {
-            [`0x${'ab'.repeat(32)}`]: slotCfg('lower'),
-            [`0x${'AB'.repeat(32)}`]: slotCfg('upper'),
-          },
-        },
-      })
-    ).toThrow(/Duplicate slot key/);
-  });
-
-  it('freezes resolved contract configs so shared layouts cannot be mutated', () => {
-    const config = resolveContractsConfig({
-      contracts: {
-        '1': {
-          [PROTOCOL_ADDR]: { name: 'First', slots: '{{storageLayouts.demo}}' },
-          [OTHER_ADDR]: { name: 'Second', slots: '{{storageLayouts.demo}}' },
-        },
-      },
-      storageLayouts: {
-        demo: {
-          [slot(1)]: slotCfg('Demo slot', {
-            elements: { label: '_demo', summary: 'demo element', maxSlots: 4 },
-          }),
-        },
-      },
-    });
-
-    const assertDeeplyFrozen = (value: unknown, visited = new Set<unknown>()): number => {
-      if (typeof value !== 'object' || value === null || visited.has(value)) return 0;
-      visited.add(value);
-      expect(Object.isFrozen(value)).toBe(true);
-      let count = 1;
-      for (const child of Object.values(value)) {
-        count += assertDeeplyFrozen(child, visited);
-      }
-      return count;
-    };
-    expect(assertDeeplyFrozen(config)).toBeGreaterThanOrEqual(7);
-  });
 });
 
 describe('decodeStateDiffFile', () => {
@@ -1004,10 +853,10 @@ describe('schema validation, ABI error context, merging, and deterministic sorti
       [{ stateDiff: '0x' }, /Invalid stateDiff\.json.*stateDiff/],
       [{ preimages: '0x' }, /Invalid stateDiff\.json.*preimages/],
       [{ overrides: '0x' }, /Invalid stateDiff\.json.*overrides/],
-      [{ safeTx: '0x' }, /Invalid stateDiff\.json.*safeTx/],
-      [{ safeTx: 123 }, /Invalid stateDiff\.json.*safeTx/],
-      [{ safeTx: 'not-hex' }, /Invalid stateDiff\.json.*safeTx/],
-      [{ safeTx: '0xabc' }, /Invalid stateDiff\.json.*safeTx/],
+      [{ safeTx: '0x' }, /Invalid stateDiff\.json.*safeTx: must be/],
+      [{ safeTx: 123 }, /Invalid stateDiff\.json.*safeTx: must be/],
+      [{ safeTx: 'not-hex' }, /Invalid stateDiff\.json.*safeTx: must be/],
+      [{ safeTx: '0xabc' }, /Invalid stateDiff\.json.*safeTx: must be/],
     ] as const) {
       expect(() => decodeStateDiffFile({ ...valid, ...patch }, baseOpts)).toThrow(pattern);
     }
@@ -1034,6 +883,33 @@ describe('schema validation, ABI error context, merging, and deterministic sorti
         new RegExp(`Failed to decode stateDiff\\.json field "${field}" at /tmp/stateDiff\\.json:`)
       );
     }
+  });
+
+  it('does not mislabel SafeTx hash-mismatch errors as ABI decode failures', () => {
+    const encodedSafeTx = encodeAbiParameters(SAFE_TX_ABI, [
+      {
+        to: OTHER_ADDR,
+        value: BigInt(0),
+        data: '0x1234',
+        operation: 0,
+        safeTxGas: BigInt(0),
+        baseGas: BigInt(0),
+        gasPrice: BigInt(0),
+        gasToken: ZERO_ADDR,
+        refundReceiver: ZERO_ADDR,
+        nonce: BigInt(1),
+      },
+    ]);
+
+    let thrown: Error | undefined;
+    try {
+      decodeFixture({ safeTx: encodedSafeTx });
+    } catch (err) {
+      thrown = err as Error;
+    }
+
+    expect(thrown?.message).toMatch(/does not hash to the domain\/message hashes being signed/);
+    expect(thrown?.message).not.toMatch(/Failed to decode/);
   });
 
   it('merges duplicate contract override entries with last-write-wins semantics', () => {
