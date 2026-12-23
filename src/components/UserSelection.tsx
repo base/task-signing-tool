@@ -30,32 +30,36 @@ export function UserSelection({ network, upgradeId, onSelect }: UserSelectionPro
       return;
     }
 
-    let isActive = true;
+    const controller = new AbortController();
     setLoadingUsers(true);
 
     const fetchAvailableUsers = async () => {
       try {
-        const response = await fetch(
-          `/api/upgrade-config?network=${network.toLowerCase()}&upgradeId=${upgradeId}`
-        );
+        const params = new URLSearchParams({
+          network: network.toLowerCase(),
+          upgradeId,
+        });
+        const response = await fetch(`/api/upgrade-config?${params.toString()}`, {
+          signal: controller.signal,
+        });
         if (!response.ok) {
           const message = await response.text();
           throw new Error(message || response.statusText);
         }
         const { configOptions } = await response.json();
 
-        if (!isActive) return;
+        if (controller.signal.aborted) return;
 
         setAvailableUsers(configOptions);
         setError('');
       } catch (err) {
-        if (!isActive) return;
+        if (controller.signal.aborted || (err as Error)?.name === 'AbortError') return;
         const message = err instanceof Error ? err.message : String(err);
         console.error('Failed to fetch upgrade config:', err);
         setError(`Failed to fetch upgrade config: ${message}`);
         setAvailableUsers([]);
       } finally {
-        if (isActive) {
+        if (!controller.signal.aborted) {
           setLoadingUsers(false);
         }
       }
@@ -64,7 +68,7 @@ export function UserSelection({ network, upgradeId, onSelect }: UserSelectionPro
     fetchAvailableUsers();
 
     return () => {
-      isActive = false;
+      controller.abort();
     };
   }, [network, upgradeId]);
 
