@@ -7,12 +7,156 @@ const OUTPUT_TAIL_CHARS = 2000;
 const DEFAULT_MAX_STDOUT_CHARS = 16 * 1024 * 1024;
 const DEFAULT_MAX_STDERR_CHARS = 1 * 1024 * 1024;
 
+const POSIX_BASE_ALLOWED_ENV_KEYS = new Set([
+  // Standard POSIX runtime, terminal, locale, and temp paths
+  'PATH',
+  'HOME',
+  'USER',
+  'LOGNAME',
+  'TMPDIR',
+  'TMP',
+  'TEMP',
+  'TERM',
+  'COLORTERM',
+  'NO_COLOR',
+  'LANG',
+  'LANGUAGE',
+  'TZ',
+  'CI',
+  // CA bundles and HTTP proxy settings (explicit keys; excludes SSLKEYLOGFILE)
+  'SSL_CERT_FILE',
+  'SSL_CERT_DIR',
+  'NODE_EXTRA_CA_CERTS',
+  'HTTP_PROXY',
+  'HTTPS_PROXY',
+  'ALL_PROXY',
+  'NO_PROXY',
+  'http_proxy',
+  'https_proxy',
+  'all_proxy',
+  'no_proxy',
+  // Standard XDG base directories
+  'XDG_CONFIG_HOME',
+  'XDG_CACHE_HOME',
+  'XDG_DATA_HOME',
+  'XDG_STATE_HOME',
+  'XDG_RUNTIME_DIR',
+  'XDG_CONFIG_DIRS',
+  'XDG_DATA_DIRS',
+]);
+
+const WINDOWS_BASE_ALLOWED_ENV_KEYS_UPPER = new Set([
+  ...[...POSIX_BASE_ALLOWED_ENV_KEYS].map(key => key.toUpperCase()),
+  // Windows core process, shell, and user profile paths (matched case-insensitively on win32)
+  'SYSTEMROOT',
+  'WINDIR',
+  'COMSPEC',
+  'PATHEXT',
+  'USERPROFILE',
+  'APPDATA',
+  'LOCALAPPDATA',
+  'HOMEDRIVE',
+  'HOMEPATH',
+  'SYSTEMDRIVE',
+]);
+
+const ALLOWED_SUBPROCESS_ENV_PREFIXES = ['LC_'] as const;
+const PROXY_URL_ENV_KEYS_UPPER = new Set(['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY']);
+
+function hasUrlCredentials(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed.includes('://') ? trimmed : `http://${trimmed}`);
+    return parsed.username.length > 0 || parsed.password.length > 0;
+  } catch {
+    return trimmed.includes('@');
+  }
+}
+
+export type SubprocessEnv = Record<string, string | undefined>;
+
+export type BuildSubprocessEnvOptions = {
+  /** Additional host env keys to inherit on top of the OS base allowlist. */
+  allowKeys?: Iterable<string>;
+  /** Explicit env entries merged on top of the sanitized host env (`undefined` removes a key). */
+  overrides?: SubprocessEnv;
+  /** Host environment to read from (defaults to `process.env`). */
+  sourceEnv?: SubprocessEnv;
+  /** Platform rules for env key matching (defaults to `process.platform`). */
+  platform?: NodeJS.Platform;
+};
+
+/**
+ * Builds a sanitized subprocess environment from a minimal OS allowlist (stripping ambient
+ * secrets such as cloud credentials, API keys, toolchain tokens, and proxy URLs carrying
+ * embedded userinfo), plus optional caller-approved host keys and explicit overrides.
+ */
+export function buildSubprocessEnv(options: BuildSubprocessEnvOptions = {}): SubprocessEnv {
+  const { allowKeys, overrides, sourceEnv = process.env, platform = process.platform } = options;
+  const isWin32 = platform === 'win32';
+  const extraAllowedKeys = allowKeys
+    ? new Set(isWin32 ? Array.from(allowKeys, key => key.toUpperCase()) : allowKeys)
+    : undefined;
+  const sanitized: SubprocessEnv = {};
+  const win32KeysByUpper = isWin32 ? new Map<string, string>() : undefined;
+  const baseAllowedKeys = isWin32
+    ? WINDOWS_BASE_ALLOWED_ENV_KEYS_UPPER
+    : POSIX_BASE_ALLOWED_ENV_KEYS;
+
+  for (const [key, value] of Object.entries(sourceEnv)) {
+    if (value === undefined) continue;
+    const lookupKey = isWin32 ? key.toUpperCase() : key;
+    const allowed =
+      baseAllowedKeys.has(lookupKey) ||
+      extraAllowedKeys?.has(lookupKey) === true ||
+      ALLOWED_SUBPROCESS_ENV_PREFIXES.some(prefix => lookupKey.startsWith(prefix));
+    if (!allowed) continue;
+    if (PROXY_URL_ENV_KEYS_UPPER.has(key.toUpperCase()) && hasUrlCredentials(value)) {
+      console.warn(
+        `⚠️ Omitting subprocess proxy env var "${key}" because it contains embedded credentials.`
+      );
+      continue;
+    }
+    sanitized[key] = value;
+    win32KeysByUpper?.set(lookupKey, key);
+  }
+
+  if (overrides) {
+    for (const [key, value] of Object.entries(overrides)) {
+      if (win32KeysByUpper) {
+        const upper = key.toUpperCase();
+        const existingKey = win32KeysByUpper.get(upper);
+        if (existingKey !== undefined && existingKey !== key) {
+          delete sanitized[existingKey];
+        }
+        if (value === undefined) {
+          delete sanitized[key];
+          win32KeysByUpper.delete(upper);
+        } else {
+          sanitized[key] = value;
+          win32KeysByUpper.set(upper, key);
+        }
+      } else if (value === undefined) {
+        delete sanitized[key];
+      } else {
+        sanitized[key] = value;
+      }
+    }
+  }
+
+  return sanitized;
+}
+
 export type RunCommandOptions = {
   command: string;
   args: string[];
   cwd: string;
   timeoutMs: number;
-  env?: NodeJS.ProcessEnv;
+  /** Additional host env keys to inherit on top of the OS base allowlist. */
+  allowEnvKeys?: Iterable<string>;
+  /** Explicit env entries merged on top of the sanitized host env (`undefined` removes a key). */
+  envOverrides?: SubprocessEnv;
   killGraceMs?: number;
   signal?: AbortSignal;
   maxStdoutChars?: number;
@@ -32,7 +176,7 @@ export type RunInteractiveCommandOptions = {
   command: string;
   args?: readonly string[];
   cwd?: string;
-  env?: NodeJS.ProcessEnv;
+  env?: SubprocessEnv;
   killGraceMs?: number;
   /** Grace window (ms) after an abnormal exit to let a concurrent parent AbortSignal fire (default: 100). */
   abortSettleMs?: number;
@@ -167,7 +311,7 @@ type SpawnManagedChildOptions<T> = {
   command: string;
   args: readonly string[];
   cwd?: string;
-  env?: NodeJS.ProcessEnv;
+  env?: SubprocessEnv;
   stdio: StdioOptions;
   detached: boolean;
   timeoutMs?: number;
@@ -204,7 +348,7 @@ function spawnManagedChild<T>({
 
     const child = spawn(command, [...args], {
       cwd,
-      env,
+      env: env as NodeJS.ProcessEnv | undefined,
       stdio,
       detached,
       shell: false,
@@ -327,7 +471,8 @@ export function runCommand({
   args,
   cwd,
   timeoutMs,
-  env = process.env,
+  allowEnvKeys,
+  envOverrides,
   killGraceMs = DEFAULT_KILL_GRACE_MS,
   signal,
   maxStdoutChars = DEFAULT_MAX_STDOUT_CHARS,
@@ -340,7 +485,7 @@ export function runCommand({
     command,
     args,
     cwd,
-    env,
+    env: buildSubprocessEnv({ allowKeys: allowEnvKeys, overrides: envOverrides }),
     stdio: ['ignore', 'pipe', 'pipe'],
     detached: process.platform !== 'win32',
     timeoutMs,
@@ -389,6 +534,9 @@ export function runCommand({
  * SIGINT to parent and child concurrently. When `signal` is provided and the child exits
  * abnormally (non-zero code or signal death), resolution waits up to `abortSettleMs`
  * (default 100ms) so a concurrent parent abort resolves as an `AbortError` instead of a child error.
+ *
+ * Unlike `runCommand`, interactive user-invoked CLIs (for example `ottr-cli`) inherit `process.env`
+ * by default unless `env` is explicitly passed.
  */
 export function runInteractiveCommand({
   command,

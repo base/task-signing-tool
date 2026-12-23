@@ -697,4 +697,87 @@ describe('StateDiffClient.simulate locking, containment, and cleanup', () => {
       await fs.rm(tmpRoot, { recursive: true, force: true });
     }
   });
+
+  it('spawns forge with a sanitized env, forge/mise allowlist, parsedCmd.env, and forced RECORD_STATE_DIFF', async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'state-diff-env-'));
+    const evmDir = path.join(tmpRoot, 'evm');
+    const binDir = path.join(tmpRoot, 'bin');
+    const captureFile = path.join(tmpRoot, 'captured-env.json');
+    const captureScript = path.join(tmpRoot, 'capture-env.cjs');
+    const fakeForgePath = path.join(binDir, 'forge');
+    await fs.mkdir(evmDir, { recursive: true });
+    await fs.mkdir(binDir, { recursive: true });
+    await fs.writeFile(
+      captureScript,
+      [
+        "const fs = require('fs');",
+        `fs.writeFileSync(${JSON.stringify(captureFile)}, JSON.stringify(process.env));`,
+        "process.stderr.write('stop-after-capture');",
+        'process.exit(1);',
+      ].join('\n')
+    );
+    await fs.writeFile(
+      fakeForgePath,
+      `#!/bin/sh\nexec "${process.execPath}" "${captureScript}" "$@"\n`,
+      { mode: 0o755 }
+    );
+
+    const client = new StateDiffClient(0, tmpRoot);
+    const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    const savedEnv = {
+      PATH: process.env.PATH,
+      CI: process.env.CI,
+      AWS_SECRET_ACCESS_KEY: process.env.AWS_SECRET_ACCESS_KEY,
+      MISE_GITHUB_TOKEN: process.env.MISE_GITHUB_TOKEN,
+      MISE_DATA_DIR: process.env.MISE_DATA_DIR,
+      FOUNDRY_ETH_RPC_URL: process.env.FOUNDRY_ETH_RPC_URL,
+      FOUNDRY_PROFILE: process.env.FOUNDRY_PROFILE,
+      FOUNDRY_VIA_IR: process.env.FOUNDRY_VIA_IR,
+      SSLKEYLOGFILE: process.env.SSLKEYLOGFILE,
+      HTTPS_PROXY: process.env.HTTPS_PROXY,
+    };
+    process.env.PATH = `${binDir}${path.delimiter}${savedEnv.PATH ?? ''}`;
+    process.env.CI = 'true';
+    process.env.AWS_SECRET_ACCESS_KEY = 'secret-aws';
+    process.env.MISE_GITHUB_TOKEN = 'ghp_mise_secret';
+    process.env.MISE_DATA_DIR = '/tmp/mise-data';
+    process.env.FOUNDRY_ETH_RPC_URL = 'https://rpc.example/secret';
+    process.env.FOUNDRY_PROFILE = 'ambient-profile';
+    process.env.FOUNDRY_VIA_IR = 'true';
+    process.env.SSLKEYLOGFILE = '/tmp/sslkeys.log';
+    process.env.HTTPS_PROXY = 'http://user:pass@proxy.internal:8443';
+
+    try {
+      await expect(
+        client.simulate(
+          'http://127.0.0.1:8545',
+          ['TASK_VAR=42', 'FOUNDRY_PROFILE=ci', 'RECORD_STATE_DIFF=false', 'forge', 'script', 'A'],
+          evmDir
+        )
+      ).rejects.toThrow(/stop-after-capture/);
+
+      const capturedEnv = JSON.parse(await fs.readFile(captureFile, 'utf8')) as Record<
+        string,
+        string | undefined
+      >;
+      expect(capturedEnv.AWS_SECRET_ACCESS_KEY).toBeUndefined();
+      expect(capturedEnv.MISE_GITHUB_TOKEN).toBeUndefined();
+      expect(capturedEnv.FOUNDRY_ETH_RPC_URL).toBeUndefined();
+      expect(capturedEnv.FOUNDRY_VIA_IR).toBeUndefined();
+      expect(capturedEnv.SSLKEYLOGFILE).toBeUndefined();
+      expect(capturedEnv.HTTPS_PROXY).toBeUndefined();
+      expect(capturedEnv.CI).toBe('true');
+      expect(capturedEnv.MISE_DATA_DIR).toBe('/tmp/mise-data');
+      expect(capturedEnv.FOUNDRY_PROFILE).toBe('ci');
+      expect(capturedEnv.TASK_VAR).toBe('42');
+      expect(capturedEnv.RECORD_STATE_DIFF).toBe('true');
+    } finally {
+      warnSpy.mockRestore();
+      for (const [key, value] of Object.entries(savedEnv)) {
+        if (value === undefined) delete process.env[key];
+        else process.env[key] = value;
+      }
+      await fs.rm(tmpRoot, { recursive: true, force: true });
+    }
+  });
 });

@@ -1,9 +1,15 @@
-import { describe, expect, it } from '@jest/globals';
+import { describe, expect, it, jest } from '@jest/globals';
 import { promises as fs } from 'fs';
 import os from 'os';
 import path from 'path';
 import { isAbortError } from '../abort';
-import { CommandTimeoutError, runCommand, runInteractiveCommand, tailOutput } from '../subprocess';
+import {
+  buildSubprocessEnv,
+  CommandTimeoutError,
+  runCommand,
+  runInteractiveCommand,
+  tailOutput,
+} from '../subprocess';
 import { waitForFile, waitForPidFile, waitForProcessExit } from './process-helpers';
 
 describe('runCommand', () => {
@@ -525,6 +531,183 @@ describe('runInteractiveCommand', () => {
       abortSettleMs: 50,
     });
     expect(result).toEqual({ code: null, signal: 'SIGINT' });
+  });
+});
+
+describe('buildSubprocessEnv', () => {
+  it('keeps the POSIX base allowlist and strips ambient secrets, toolchain keys, and credentialed proxies', () => {
+    const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const sourceEnv: Record<string, string | undefined> = {
+        PATH: '/usr/bin',
+        HOME: '/home/tester',
+        USER: 'tester',
+        TMPDIR: '/tmp',
+        TERM: 'xterm-256color',
+        LANG: 'en_US.UTF-8',
+        LC_ALL: 'en_US.UTF-8',
+        CI: 'true',
+        XDG_CONFIG_HOME: '/home/tester/.config',
+        SSL_CERT_FILE: '/etc/ssl/cert.pem',
+        SSL_CERT_DIR: '/etc/ssl/certs',
+        NODE_EXTRA_CA_CERTS: '/etc/ssl/extra.pem',
+        HTTP_PROXY: 'http://proxy.internal:8080',
+        https_proxy: 'proxy.internal:8443',
+        NO_PROXY: '127.0.0.1,localhost',
+        // Proxy URLs carrying credentials must be stripped (warning logs key name only)
+        HTTPS_PROXY: 'http://alice:secret@proxy.internal:8443',
+        ALL_PROXY: 'socks5://token@proxy.internal:1080',
+        http_proxy: 'user:pass@proxy.internal:8080',
+        // Ambient secrets and non-base toolchain vars must be stripped by default
+        AWS_SECRET_ACCESS_KEY: 'secret-aws',
+        GITHUB_TOKEN: 'ghp_secret',
+        MISE_DATA_DIR: '/home/tester/.local/share/mise',
+        MISE_GITHUB_TOKEN: 'ghp_mise_secret',
+        FOUNDRY_PROFILE: 'ci',
+        FOUNDRY_ETH_RPC_URL: 'https://eth-mainnet.g.alchemy.com/v2/secret-key',
+        FOUNDRY_PRIVATE_KEY: '0xdeadbeef',
+        SSLKEYLOGFILE: '/tmp/sslkeys.log',
+        ETH_PRIVATE_KEY: '0x1234',
+        CUSTOM_APP_SECRET: 'top-secret',
+        SystemRoot: 'C:\\Windows',
+        UNDEFINED_VAR: undefined,
+      };
+
+      expect(buildSubprocessEnv({ sourceEnv, platform: 'linux' })).toEqual({
+        PATH: '/usr/bin',
+        HOME: '/home/tester',
+        USER: 'tester',
+        TMPDIR: '/tmp',
+        TERM: 'xterm-256color',
+        LANG: 'en_US.UTF-8',
+        LC_ALL: 'en_US.UTF-8',
+        CI: 'true',
+        XDG_CONFIG_HOME: '/home/tester/.config',
+        SSL_CERT_FILE: '/etc/ssl/cert.pem',
+        SSL_CERT_DIR: '/etc/ssl/certs',
+        NODE_EXTRA_CA_CERTS: '/etc/ssl/extra.pem',
+        HTTP_PROXY: 'http://proxy.internal:8080',
+        https_proxy: 'proxy.internal:8443',
+        NO_PROXY: '127.0.0.1,localhost',
+      });
+      expect(warnSpy).toHaveBeenCalledTimes(3);
+      const warnings = warnSpy.mock.calls.map(call => String(call[0])).join('\n');
+      expect(warnings).toContain('"HTTPS_PROXY"');
+      expect(warnings).toContain('"ALL_PROXY"');
+      expect(warnings).toContain('"http_proxy"');
+      expect(warnings).not.toContain('alice');
+      expect(warnings).not.toContain('secret');
+      expect(warnings).not.toContain('token');
+      expect(warnings).not.toContain('pass');
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('inherits caller-approved allowKeys and merges explicit overrides (removing undefined keys)', () => {
+    const sourceEnv: Record<string, string | undefined> = {
+      PATH: '/usr/bin',
+      TERM: 'xterm',
+      MISE_DATA_DIR: '/home/tester/.local/share/mise',
+      MISE_GITHUB_TOKEN: 'ghp_mise_secret',
+      FOUNDRY_PROFILE: 'ambient-dev',
+      GITHUB_TOKEN: 'ghp_secret',
+    };
+
+    expect(
+      buildSubprocessEnv({
+        allowKeys: ['MISE_DATA_DIR'],
+        overrides: { RECORD_STATE_DIFF: 'true', TERM: undefined, CUSTOM_VAR: 'value' },
+        sourceEnv,
+        platform: 'darwin',
+      })
+    ).toEqual({
+      PATH: '/usr/bin',
+      MISE_DATA_DIR: '/home/tester/.local/share/mise',
+      RECORD_STATE_DIFF: 'true',
+      CUSTOM_VAR: 'value',
+    });
+  });
+
+  it('matches Windows env keys case-insensitively and deduplicates overridden keys', () => {
+    const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const sourceEnv: Record<string, string | undefined> = {
+        Path: 'C:\\Windows\\System32',
+        SystemRoot: 'C:\\Windows',
+        ComSpec: 'C:\\Windows\\System32\\cmd.exe',
+        windir: 'C:\\Windows',
+        Temp: 'C:\\Users\\tester\\AppData\\Local\\Temp',
+        LocalAppData: 'C:\\Users\\tester\\AppData\\Local',
+        Lc_All: 'en_US.UTF-8',
+        Http_Proxy: 'http://proxy.internal:8080',
+        Https_Proxy: 'http://user:pass@proxy.internal:8443',
+        Mise_Data_Dir: 'C:\\Users\\tester\\mise',
+        Term: 'xterm',
+        AWS_SECRET_ACCESS_KEY: 'secret-aws',
+      };
+
+      expect(
+        buildSubprocessEnv({
+          allowKeys: ['MISE_DATA_DIR'],
+          overrides: { PATH: 'C:\\custom;C:\\Windows\\System32', TERM: undefined },
+          sourceEnv,
+          platform: 'win32',
+        })
+      ).toEqual({
+        PATH: 'C:\\custom;C:\\Windows\\System32',
+        SystemRoot: 'C:\\Windows',
+        ComSpec: 'C:\\Windows\\System32\\cmd.exe',
+        windir: 'C:\\Windows',
+        Temp: 'C:\\Users\\tester\\AppData\\Local\\Temp',
+        LocalAppData: 'C:\\Users\\tester\\AppData\\Local',
+        Lc_All: 'en_US.UTF-8',
+        Http_Proxy: 'http://proxy.internal:8080',
+        Mise_Data_Dir: 'C:\\Users\\tester\\mise',
+      });
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('strips ambient secrets in runCommand while honoring allowEnvKeys and envOverrides', async () => {
+    const prevAws = process.env.AWS_SECRET_ACCESS_KEY;
+    const prevMiseData = process.env.MISE_DATA_DIR;
+    process.env.AWS_SECRET_ACCESS_KEY = 'super-secret-aws-key';
+    process.env.MISE_DATA_DIR = '/tmp/mise-data';
+    try {
+      const defaultRes = await runCommand({
+        command: process.execPath,
+        args: ['-e', 'process.stdout.write(JSON.stringify(process.env))'],
+        cwd: process.cwd(),
+        timeoutMs: 5000,
+      });
+      expect(defaultRes.code).toBe(0);
+      const defaultEnv = JSON.parse(defaultRes.stdout) as Record<string, string>;
+      expect(defaultEnv.AWS_SECRET_ACCESS_KEY).toBeUndefined();
+      expect(defaultEnv.MISE_DATA_DIR).toBeUndefined();
+      expect(defaultEnv.PATH).toBe(process.env.PATH);
+
+      const configuredRes = await runCommand({
+        command: process.execPath,
+        args: ['-e', 'process.stdout.write(JSON.stringify(process.env))'],
+        cwd: process.cwd(),
+        timeoutMs: 5000,
+        allowEnvKeys: ['MISE_DATA_DIR'],
+        envOverrides: { RECORD_STATE_DIFF: 'true' },
+      });
+      expect(configuredRes.code).toBe(0);
+      const configuredEnv = JSON.parse(configuredRes.stdout) as Record<string, string>;
+      expect(configuredEnv.AWS_SECRET_ACCESS_KEY).toBeUndefined();
+      expect(configuredEnv.MISE_DATA_DIR).toBe('/tmp/mise-data');
+      expect(configuredEnv.RECORD_STATE_DIFF).toBe('true');
+    } finally {
+      if (prevAws === undefined) delete process.env.AWS_SECRET_ACCESS_KEY;
+      else process.env.AWS_SECRET_ACCESS_KEY = prevAws;
+      if (prevMiseData === undefined) delete process.env.MISE_DATA_DIR;
+      else process.env.MISE_DATA_DIR = prevMiseData;
+    }
   });
 });
 

@@ -100,7 +100,7 @@ describe('genValidationFile CLI signal handling', () => {
     let grandchildPid: number | undefined;
     const shimPath = await writeFakeForgeShim(
       tmpRoot,
-      '#!/bin/sh\nprintf "{}" > stateDiff.json\nsleep 60 &\necho $! > "$PID_FILE.tmp" && mv "$PID_FILE.tmp" "$PID_FILE"\nwait\n'
+      `#!/bin/sh\nprintf "{}" > stateDiff.json\nsleep 60 &\necho $! > "${pidFile}.tmp" && mv "${pidFile}.tmp" "${pidFile}"\nwait\n`
     );
     const forgeCmd = 'forge script Test';
     const cli = spawn(
@@ -118,7 +118,7 @@ describe('genValidationFile CLI signal handling', () => {
       ],
       {
         stdio: ['ignore', 'pipe', 'pipe'],
-        env: { ...process.env, PATH: shimPath, PID_FILE: pidFile },
+        env: { ...process.env, PATH: shimPath },
       }
     );
 
@@ -167,13 +167,15 @@ describe('genValidationFile CLI signal handling', () => {
       [
         "const fs = require('fs');",
         "const { spawn } = require('child_process');",
+        `const pidFile = ${JSON.stringify(pidFile)};`,
+        `const termFile = ${JSON.stringify(termFile)};`,
         "process.on('SIGTERM', () => {",
-        "  fs.writeFileSync(process.env.TERM_FILE + '.tmp', '1');",
-        "  fs.renameSync(process.env.TERM_FILE + '.tmp', process.env.TERM_FILE);",
+        "  fs.writeFileSync(termFile + '.tmp', '1');",
+        "  fs.renameSync(termFile + '.tmp', termFile);",
         '});',
         `const child = spawn(process.execPath, ['-e', 'process.on("SIGTERM", () => {}); setInterval(() => {}, 60000)']);`,
-        "fs.writeFileSync(process.env.PID_FILE + '.tmp', String(child.pid));",
-        "fs.renameSync(process.env.PID_FILE + '.tmp', process.env.PID_FILE);",
+        "fs.writeFileSync(pidFile + '.tmp', String(child.pid));",
+        "fs.renameSync(pidFile + '.tmp', pidFile);",
         'setInterval(() => {}, 60000);',
       ].join('\n')
     );
@@ -198,7 +200,7 @@ describe('genValidationFile CLI signal handling', () => {
       ],
       {
         stdio: ['ignore', 'pipe', 'pipe'],
-        env: { ...process.env, PATH: shimPath, PID_FILE: pidFile, TERM_FILE: termFile },
+        env: { ...process.env, PATH: shimPath },
       }
     );
 
@@ -280,13 +282,17 @@ describe('genValidationFile CLI signal handling', () => {
       captureScript,
       [
         "const fs = require('fs');",
+        `const captureFile = ${JSON.stringify(captureFile)};`,
         'fs.writeFileSync(',
-        '  process.env.CAPTURE_FILE,',
+        '  captureFile,',
         '  JSON.stringify({',
         '    argv: process.argv.slice(2),',
         '    note: process.env.NOTE,',
         '    empty: process.env.EMPTY,',
         '    recordStateDiff: process.env.RECORD_STATE_DIFF,',
+        '    awsSecret: process.env.AWS_SECRET_ACCESS_KEY ?? null,',
+        '    miseToken: process.env.MISE_GITHUB_TOKEN ?? null,',
+        '    ambientFoundryProfile: process.env.FOUNDRY_PROFILE ?? null,',
         '  })',
         ');',
         'process.exit(1);',
@@ -313,7 +319,13 @@ describe('genValidationFile CLI signal handling', () => {
         ],
         {
           stdio: ['ignore', 'pipe', 'pipe'],
-          env: { ...process.env, PATH: shimPath, CAPTURE_FILE: captureFile },
+          env: {
+            ...process.env,
+            PATH: shimPath,
+            AWS_SECRET_ACCESS_KEY: 'should-not-leak',
+            MISE_GITHUB_TOKEN: 'ghp_should_not_leak',
+            FOUNDRY_PROFILE: 'ambient-profile',
+          },
         }
       );
 
@@ -328,6 +340,9 @@ describe('genValidationFile CLI signal handling', () => {
         note: 'hello world',
         empty: '',
         recordStateDiff: 'true',
+        awsSecret: null,
+        miseToken: null,
+        ambientFoundryProfile: null,
       });
     } finally {
       await fs.rm(tmpRoot, { recursive: true, force: true });
