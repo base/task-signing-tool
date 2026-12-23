@@ -11,7 +11,6 @@ import { AddressSchema } from './config-schemas';
 import {
   isValidChainId,
   loadBundledContractsConfig,
-  lookupContract,
   resolveContractsConfig,
   type ContractCfg,
   type ResolvedContractsConfig,
@@ -340,7 +339,7 @@ function convertOverridesToJSON(
     const addrLower = o.contractAddress.toLowerCase();
     let entry = aggregated.get(addrLower);
     if (!entry) {
-      const contract = lookupContract(cfg, chainId, addrLower);
+      const contract = cfg.lookup(chainId, addrLower);
       entry = { contract, name: contract?.name ?? '<<ContractName>>', storageMap: new Map() };
       aggregated.set(addrLower, entry);
     }
@@ -383,7 +382,7 @@ function convertDiffsToJSON(
   );
   for (const d of sortedDiffs) {
     const addrLower = d.address.toLowerCase();
-    const contract = lookupContract(cfg, chainId, addrLower);
+    const contract = cfg.lookup(chainId, addrLower);
     const name = contract?.name ?? '<<ContractName>>';
     const storageArray = Array.from(d.storageDiffs.values());
     storageArray.sort((a, b) => compareLexically(a.key, b.key));
@@ -439,7 +438,7 @@ function extractBalanceChanges(
 
   for (const [addr, value] of accMap) {
     if (value.delta === BigInt(0)) continue;
-    const contract = lookupContract(cfg, chainId, addr);
+    const contract = cfg.lookup(chainId, addr);
     const name = contract?.name ?? '<<ContractName>>';
     const after = value.lastNew;
     const before = after - value.delta;

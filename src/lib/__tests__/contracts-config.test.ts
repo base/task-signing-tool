@@ -1,10 +1,6 @@
 import { describe, expect, it } from '@jest/globals';
 import { maxUint256, type Address, type Hex } from 'viem';
-import {
-  loadBundledContractsConfig,
-  lookupContract,
-  resolveContractsConfig,
-} from '../contracts-config';
+import { loadBundledContractsConfig, resolveContractsConfig } from '../contracts-config';
 
 const PROTOCOL_ADDR: Address = '0x0000000000000000000000000000000000000001';
 const slot = (n: number): Hex => `0x${n.toString(16).padStart(64, '0')}` as Hex;
@@ -18,7 +14,7 @@ const slotCfg = (summary: string) => ({
 describe('contracts-config', () => {
   it('loads and validates the bundled contracts.json', () => {
     const config = loadBundledContractsConfig();
-    const safe = lookupContract(config, '1', '0x9855054731540A48b28990B63DcF4f33d8AE46A1');
+    const safe = config.lookup('1', '0x9855054731540A48b28990B63DcF4f33d8AE46A1');
 
     expect(safe?.name).toBe('CB Coordinator Safe - Mainnet');
     expect(safe?.slots.get(slot(5))?.summary).toBe('Increments the nonce');
@@ -38,10 +34,10 @@ describe('contracts-config', () => {
       },
     });
 
-    const contract = lookupContract(config, '1', mixedCaseAddr.toLowerCase());
+    const contract = config.lookup('1', mixedCaseAddr.toLowerCase());
     expect(contract?.name).toBe('Example');
     expect(contract?.slots.get(upperSlot.toLowerCase() as Hex)?.summary).toBe('Demo slot');
-    expect(lookupContract(config, '1', 'toString')).toBeUndefined();
+    expect(config.lookup('1', 'toString')).toBeUndefined();
     expect(contract?.slots.get('toString' as Hex)).toBeUndefined();
   });
 

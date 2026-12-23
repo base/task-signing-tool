@@ -260,11 +260,3 @@ export function loadBundledContractsConfig(): ResolvedContractsConfig {
   }
   return cachedBundledConfig;
 }
-
-export function lookupContract(
-  config: ResolvedContractsConfig,
-  chainId: string,
-  address: string
-): ContractCfg | undefined {
-  return config.lookup(chainId, address);
-}
