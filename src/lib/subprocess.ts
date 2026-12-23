@@ -21,6 +21,19 @@ const POSIX_BASE_ALLOWED_ENV_KEYS = new Set([
   'NO_COLOR',
   'LANG',
   'LANGUAGE',
+  'LC_ALL',
+  'LC_COLLATE',
+  'LC_CTYPE',
+  'LC_MESSAGES',
+  'LC_MONETARY',
+  'LC_NUMERIC',
+  'LC_TIME',
+  'LC_ADDRESS',
+  'LC_IDENTIFICATION',
+  'LC_MEASUREMENT',
+  'LC_NAME',
+  'LC_PAPER',
+  'LC_TELEPHONE',
   'TZ',
   'CI',
   // CA bundles and HTTP proxy settings (explicit keys; excludes SSLKEYLOGFILE)
@@ -60,7 +73,6 @@ const WINDOWS_BASE_ALLOWED_ENV_KEYS_UPPER = new Set([
   'SYSTEMDRIVE',
 ]);
 
-const ALLOWED_SUBPROCESS_ENV_PREFIXES = ['LC_'] as const;
 const PROXY_URL_ENV_KEYS_UPPER = new Set(['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY']);
 
 function hasUrlCredentials(raw: string): boolean {
@@ -104,44 +116,45 @@ export function buildSubprocessEnv(options: BuildSubprocessEnvOptions = {}): Sub
     ? WINDOWS_BASE_ALLOWED_ENV_KEYS_UPPER
     : POSIX_BASE_ALLOWED_ENV_KEYS;
 
+  const applyEntry = (key: string, value: string | undefined) => {
+    if (win32KeysByUpper) {
+      const upper = key.toUpperCase();
+      const existingKey = win32KeysByUpper.get(upper);
+      if (existingKey !== undefined && existingKey !== key) {
+        delete sanitized[existingKey];
+      }
+      if (value === undefined) {
+        delete sanitized[key];
+        win32KeysByUpper.delete(upper);
+      } else {
+        sanitized[key] = value;
+        win32KeysByUpper.set(upper, key);
+      }
+    } else if (value === undefined) {
+      delete sanitized[key];
+    } else {
+      sanitized[key] = value;
+    }
+  };
+
   for (const [key, value] of Object.entries(sourceEnv)) {
     if (value === undefined) continue;
     const lookupKey = isWin32 ? key.toUpperCase() : key;
-    const allowed =
-      baseAllowedKeys.has(lookupKey) ||
-      extraAllowedKeys?.has(lookupKey) === true ||
-      ALLOWED_SUBPROCESS_ENV_PREFIXES.some(prefix => lookupKey.startsWith(prefix));
-    if (!allowed) continue;
+    if (!baseAllowedKeys.has(lookupKey) && extraAllowedKeys?.has(lookupKey) !== true) {
+      continue;
+    }
     if (PROXY_URL_ENV_KEYS_UPPER.has(key.toUpperCase()) && hasUrlCredentials(value)) {
       console.warn(
         `⚠️ Omitting subprocess proxy env var "${key}" because it contains embedded credentials.`
       );
       continue;
     }
-    sanitized[key] = value;
-    win32KeysByUpper?.set(lookupKey, key);
+    applyEntry(key, value);
   }
 
   if (overrides) {
     for (const [key, value] of Object.entries(overrides)) {
-      if (win32KeysByUpper) {
-        const upper = key.toUpperCase();
-        const existingKey = win32KeysByUpper.get(upper);
-        if (existingKey !== undefined && existingKey !== key) {
-          delete sanitized[existingKey];
-        }
-        if (value === undefined) {
-          delete sanitized[key];
-          win32KeysByUpper.delete(upper);
-        } else {
-          sanitized[key] = value;
-          win32KeysByUpper.set(upper, key);
-        }
-      } else if (value === undefined) {
-        delete sanitized[key];
-      } else {
-        sanitized[key] = value;
-      }
+      applyEntry(key, value);
     }
   }
 
@@ -465,6 +478,9 @@ function spawnManagedChild<T>({
  * During timeout or abort teardown, if the direct child exits and closes stdio before
  * `killGraceMs` elapses, any remaining processes in its process group are immediately
  * reaped with SIGKILL rather than waiting out the full grace window.
+ *
+ * Spawns with a sanitized allowlist environment (`buildSubprocessEnv`) rather than inheriting
+ * `process.env`; pass `allowEnvKeys` for extra host keys and `envOverrides` for explicit entries.
  */
 export function runCommand({
   command,

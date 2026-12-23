@@ -546,6 +546,7 @@ describe('buildSubprocessEnv', () => {
         TERM: 'xterm-256color',
         LANG: 'en_US.UTF-8',
         LC_ALL: 'en_US.UTF-8',
+        LC_CTYPE: 'en_US.UTF-8',
         CI: 'true',
         XDG_CONFIG_HOME: '/home/tester/.config',
         SSL_CERT_FILE: '/etc/ssl/cert.pem',
@@ -569,6 +570,7 @@ describe('buildSubprocessEnv', () => {
         SSLKEYLOGFILE: '/tmp/sslkeys.log',
         ETH_PRIVATE_KEY: '0x1234',
         CUSTOM_APP_SECRET: 'top-secret',
+        LC_API_KEY: 'secret-lc-key',
         SystemRoot: 'C:\\Windows',
         UNDEFINED_VAR: undefined,
       };
@@ -581,6 +583,7 @@ describe('buildSubprocessEnv', () => {
         TERM: 'xterm-256color',
         LANG: 'en_US.UTF-8',
         LC_ALL: 'en_US.UTF-8',
+        LC_CTYPE: 'en_US.UTF-8',
         CI: 'true',
         XDG_CONFIG_HOME: '/home/tester/.config',
         SSL_CERT_FILE: '/etc/ssl/cert.pem',
@@ -629,21 +632,25 @@ describe('buildSubprocessEnv', () => {
     });
   });
 
-  it('matches Windows env keys case-insensitively and deduplicates overridden keys', () => {
+  it('matches Windows env keys case-insensitively and deduplicates source and override keys', () => {
     const warnSpy = jest.spyOn(console, 'warn').mockImplementation(() => {});
     try {
       const sourceEnv: Record<string, string | undefined> = {
         Path: 'C:\\Windows\\System32',
+        PATH: 'C:\\Windows\\System32;C:\\Tools',
         SystemRoot: 'C:\\Windows',
         ComSpec: 'C:\\Windows\\System32\\cmd.exe',
         windir: 'C:\\Windows',
+        temp: 'C:\\old-temp',
         Temp: 'C:\\Users\\tester\\AppData\\Local\\Temp',
         LocalAppData: 'C:\\Users\\tester\\AppData\\Local',
         Lc_All: 'en_US.UTF-8',
+        Lc_Api_Key: 'secret-lc-key',
         Http_Proxy: 'http://proxy.internal:8080',
         Https_Proxy: 'http://user:pass@proxy.internal:8443',
         Mise_Data_Dir: 'C:\\Users\\tester\\mise',
         Term: 'xterm',
+        term: 'dumb',
         AWS_SECRET_ACCESS_KEY: 'secret-aws',
       };
 
