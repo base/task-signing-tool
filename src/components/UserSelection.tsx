@@ -1,5 +1,5 @@
 import { useEffect, useId, useState } from 'react';
-import { Card } from './ui/Card';
+import { Card, CARD_ACTION_PROPS } from './ui/Card';
 import { Button } from './ui/Button';
 import { SectionHeader } from './ui/SectionHeader';
 
@@ -94,77 +94,79 @@ export function UserSelection({ network, upgradeId, onSelect }: UserSelectionPro
               </p>
             </div>
           ) : (
-            <fieldset className="flex flex-col gap-4 border-0 p-0 m-0">
+            <fieldset className="min-w-0 border-0 p-0 m-0">
               <legend className="sr-only">Available signing profiles</legend>
-              {availableUsers.map((option, index) => {
-                const isSelected = selectedUser?.name === option.name;
-                const optionId = `${profileGroupId}-${index}`;
-                const descriptionId = `${optionId}-desc`;
+              <div className="flex flex-col gap-4">
+                {availableUsers.map((option, index) => {
+                  const isSelected = selectedUser?.name === option.name;
+                  const optionId = `${profileGroupId}-${index}`;
+                  const descriptionId = `${optionId}-desc`;
 
-                return (
-                  <Card
-                    key={option.name}
-                    interactive
-                    selected={isSelected}
-                    className="flex items-center justify-between"
-                  >
-                    <input
-                      id={optionId}
-                      type="radio"
-                      name={profileGroupId}
-                      value={option.name}
-                      data-card-action
-                      aria-describedby={descriptionId}
-                      checked={isSelected}
-                      onChange={() => setSelectedUser(option)}
-                      className="sr-only"
-                    />
-                    <div className="flex items-center gap-4">
-                      <div
-                        aria-hidden="true"
-                        className={`h-10 w-10 rounded-full flex items-center justify-center font-bold transition-colors ${isSelected ? 'bg-[var(--cds-primary)] text-white' : 'bg-gray-100 text-[var(--cds-text-tertiary)]'}`}
-                      >
-                        {option.displayName.charAt(0)}
-                      </div>
-                      <div>
-                        <h3
-                          className={`font-semibold transition-colors ${isSelected ? 'text-[var(--cds-primary)]' : 'text-[var(--cds-text-primary)]'}`}
+                  return (
+                    <Card
+                      key={option.name}
+                      interactive
+                      selected={isSelected}
+                      className="flex items-center justify-between"
+                    >
+                      <input
+                        id={optionId}
+                        type="radio"
+                        name={profileGroupId}
+                        value={option.name}
+                        {...CARD_ACTION_PROPS}
+                        aria-describedby={descriptionId}
+                        checked={isSelected}
+                        onChange={() => setSelectedUser(option)}
+                        className="sr-only"
+                      />
+                      <div className="flex items-center gap-4">
+                        <div
+                          aria-hidden="true"
+                          className={`h-10 w-10 rounded-full flex items-center justify-center font-bold transition-colors ${isSelected ? 'bg-[var(--cds-primary)] text-white' : 'bg-gray-100 text-[var(--cds-text-tertiary)]'}`}
                         >
-                          <label
-                            htmlFor={optionId}
-                            className="cursor-pointer after:absolute after:inset-0"
+                          {option.displayName.charAt(0)}
+                        </div>
+                        <div>
+                          <h3
+                            className={`font-semibold transition-colors ${isSelected ? 'text-[var(--cds-primary)]' : 'text-[var(--cds-text-primary)]'}`}
                           >
-                            {option.displayName}
-                          </label>
-                        </h3>
-                        <p
-                          id={descriptionId}
-                          className="text-xs text-[var(--cds-text-secondary)] font-mono mt-0.5"
-                        >
-                          {option.name}
-                        </p>
+                            <label
+                              htmlFor={optionId}
+                              className="cursor-pointer after:absolute after:inset-0"
+                            >
+                              {option.displayName}
+                            </label>
+                          </h3>
+                          <p
+                            id={descriptionId}
+                            className="text-xs text-[var(--cds-text-secondary)] font-mono mt-0.5"
+                          >
+                            {option.name}
+                          </p>
+                        </div>
                       </div>
-                    </div>
 
-                    {isSelected && (
-                      <div
-                        aria-hidden="true"
-                        className="h-6 w-6 rounded-full bg-[var(--cds-primary)] text-white flex items-center justify-center"
-                      >
-                        <svg
-                          className="w-3.5 h-3.5"
-                          fill="none"
-                          viewBox="0 0 24 24"
-                          stroke="currentColor"
-                          strokeWidth={3}
+                      {isSelected && (
+                        <div
+                          aria-hidden="true"
+                          className="h-6 w-6 rounded-full bg-[var(--cds-primary)] text-white flex items-center justify-center"
                         >
-                          <path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7" />
-                        </svg>
-                      </div>
-                    )}
-                  </Card>
-                );
-              })}
+                          <svg
+                            className="w-3.5 h-3.5"
+                            fill="none"
+                            viewBox="0 0 24 24"
+                            stroke="currentColor"
+                            strokeWidth={3}
+                          >
+                            <path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7" />
+                          </svg>
+                        </div>
+                      )}
+                    </Card>
+                  );
+                })}
+              </div>
             </fieldset>
           )}
         </div>

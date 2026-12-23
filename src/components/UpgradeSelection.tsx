@@ -1,7 +1,7 @@
 import { Upgrade } from '@/lib/types';
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { MarkdownText } from './MarkdownText';
-import { Card } from './ui/Card';
+import { Card, CARD_ACTION_PROPS } from './ui/Card';
 import { Badge } from './ui/Badge';
 import { SectionHeader } from './ui/SectionHeader';
 
@@ -10,6 +10,7 @@ interface UpgradeSelectionProps {
 }
 
 export const UpgradeSelection: React.FC<UpgradeSelectionProps> = ({ onSelect }) => {
+  const listId = useId();
   const [upgradeOptions, setUpgradeOptions] = useState<Upgrade[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -124,15 +125,19 @@ export const UpgradeSelection: React.FC<UpgradeSelectionProps> = ({ onSelect }) 
       <SectionHeader title="Select Task" description="Choose a task to validate and sign." />
 
       <div className="space-y-4">
-        {upgradeOptions.map(option => {
+        {upgradeOptions.map((option, index) => {
           const optionKey = `${option.network}-${option.id}`;
           const isExpanded = !!expandedCards[optionKey];
+          const itemId = `${listId}-${index}`;
+          const metaId = `${itemId}-meta`;
+          const statusId = `${itemId}-status`;
+          const descriptionId = `${itemId}-desc`;
 
           return (
-            <Card key={optionKey} interactive className="group">
+            <Card key={optionKey} interactive>
               <div className="flex items-start justify-between gap-6">
                 <div className="flex-1 min-w-0">
-                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 mb-2">
+                  <div id={metaId} className="flex flex-wrap items-center gap-x-3 gap-y-1.5 mb-2">
                     <Badge
                       variant="neutral"
                       size="sm"
@@ -157,7 +162,8 @@ export const UpgradeSelection: React.FC<UpgradeSelectionProps> = ({ onSelect }) 
                   <h3 className="text-lg font-semibold text-[var(--cds-text-primary)] mb-2">
                     <button
                       type="button"
-                      data-card-action
+                      {...CARD_ACTION_PROPS}
+                      aria-describedby={`${metaId} ${statusId}`}
                       onClick={() => onSelect(option)}
                       className="block w-full text-left cursor-pointer focus:outline-none after:absolute after:inset-0"
                     >
@@ -166,6 +172,7 @@ export const UpgradeSelection: React.FC<UpgradeSelectionProps> = ({ onSelect }) 
                   </h3>
 
                   <div
+                    id={descriptionId}
                     className={`text-sm text-[var(--cds-text-secondary)] [&_a]:relative [&_a]:z-10 ${
                       !isExpanded ? 'line-clamp-2' : ''
                     }`}
@@ -177,6 +184,7 @@ export const UpgradeSelection: React.FC<UpgradeSelectionProps> = ({ onSelect }) 
                     <button
                       type="button"
                       aria-expanded={isExpanded}
+                      aria-controls={descriptionId}
                       onClick={() => {
                         setExpandedCards(prev => ({ ...prev, [optionKey]: !isExpanded }));
                       }}
@@ -187,7 +195,7 @@ export const UpgradeSelection: React.FC<UpgradeSelectionProps> = ({ onSelect }) 
                   )}
                 </div>
 
-                <div className="flex flex-col items-end gap-3 shrink-0">
+                <div id={statusId} className="flex flex-col items-end gap-3 shrink-0">
                   <Badge variant="warning">{option.status}</Badge>
                 </div>
               </div>

@@ -20,6 +20,7 @@ export const Modal = ({
   'aria-labelledby': ariaLabelledBy,
 }: ModalProps) => {
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const pointerDownOnBackdropRef = useRef(false);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -54,8 +55,19 @@ export const Modal = ({
         event.preventDefault();
         onClose();
       }}
+      onClose={event => {
+        if (isOpen && !event.currentTarget.open) {
+          onClose();
+        }
+      }}
+      onPointerDown={event => {
+        pointerDownOnBackdropRef.current = event.target === event.currentTarget;
+      }}
       onClick={event => {
-        if (event.target === event.currentTarget) {
+        const shouldClose =
+          pointerDownOnBackdropRef.current && event.target === event.currentTarget;
+        pointerDownOnBackdropRef.current = false;
+        if (shouldClose) {
           onClose();
         }
       }}

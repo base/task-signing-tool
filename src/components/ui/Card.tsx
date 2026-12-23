@@ -1,10 +1,24 @@
 import React from 'react';
 
-interface CardProps extends React.HTMLAttributes<HTMLDivElement> {
+/** Spread onto the primary native control inside an `interactive` Card so Card renders its `:focus-visible` ring. */
+export const CARD_ACTION_PROPS = { 'data-card-action': '' } as const;
+
+type CardBaseProps = Omit<React.HTMLAttributes<HTMLDivElement>, 'onClick'> & {
   padding?: 'sm' | 'md' | 'lg';
-  interactive?: boolean;
   selected?: boolean;
-}
+};
+
+type CardProps = CardBaseProps &
+  (
+    | {
+        interactive: true;
+        onClick?: never;
+      }
+    | {
+        interactive?: false;
+        onClick?: React.MouseEventHandler<HTMLDivElement>;
+      }
+  );
 
 export const Card = ({
   children,
