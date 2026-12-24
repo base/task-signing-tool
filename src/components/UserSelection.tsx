@@ -9,10 +9,8 @@ export interface ConfigOption {
 }
 
 type ProfilesFetchState =
-  | { status: 'idle' }
-  | { status: 'loading' }
-  | { status: 'ready'; users: ConfigOption[] }
-  | { status: 'error'; error: string };
+  | { status: 'ready'; query: string; users: ConfigOption[] }
+  | { status: 'error'; query: string; error: string };
 
 interface UserSelectionProps {
   network: string;
@@ -28,14 +26,18 @@ export function UserSelection({ network, upgradeId, onSelect }: UserSelectionPro
       ? new URLSearchParams({ network: normalizedNetwork, upgradeId }).toString()
       : null;
 
-  const [fetchState, setFetchState] = useState<ProfilesFetchState>(() =>
-    query ? { status: 'loading' } : { status: 'idle' }
-  );
-  const [selectedUser, setSelectedUser] = useState<ConfigOption | null>(null);
+  const [fetchState, setFetchState] = useState<ProfilesFetchState | null>(null);
+  const [selection, setSelection] = useState<{
+    fetchState: ProfilesFetchState;
+    user: ConfigOption;
+  } | null>(null);
 
-  const loadingUsers = fetchState.status === 'loading';
-  const availableUsers = fetchState.status === 'ready' ? fetchState.users : [];
-  const error = fetchState.status === 'error' ? fetchState.error : '';
+  const currentFetch = query !== null && fetchState?.query === query ? fetchState : null;
+  const loadingUsers = query !== null && currentFetch === null;
+  const availableUsers = currentFetch?.status === 'ready' ? currentFetch.users : [];
+  const error = currentFetch?.status === 'error' ? currentFetch.error : '';
+  const selectedUser =
+    currentFetch !== null && selection?.fetchState === currentFetch ? selection.user : null;
 
   useEffect(() => {
     if (!query) return;
@@ -55,13 +57,14 @@ export function UserSelection({ network, upgradeId, onSelect }: UserSelectionPro
 
         if (controller.signal.aborted) return;
 
-        setFetchState({ status: 'ready', users: configOptions });
+        setFetchState({ status: 'ready', query, users: configOptions });
       } catch (err) {
         if (controller.signal.aborted) return;
         const message = err instanceof Error ? err.message : String(err);
         console.error('Failed to fetch upgrade config:', err);
         setFetchState({
           status: 'error',
+          query,
           error: `Failed to fetch upgrade config: ${message}`,
         });
       }
@@ -120,7 +123,11 @@ export function UserSelection({ network, upgradeId, onSelect }: UserSelectionPro
                         {...CARD_ACTION_PROPS}
                         aria-describedby={descriptionId}
                         checked={isSelected}
-                        onChange={() => setSelectedUser(option)}
+                        onChange={() => {
+                          if (currentFetch !== null) {
+                            setSelection({ fetchState: currentFetch, user: option });
+                          }
+                        }}
                         className="sr-only"
                       />
                       <div className="flex items-center gap-4">

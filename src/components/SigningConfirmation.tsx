@@ -29,7 +29,9 @@ export function SigningConfirmation({
   signingData,
   onBackToSetup,
 }: SigningConfirmationProps) {
-  const [copied, setCopied] = useState(false);
+  const displaySignature = toDisplaySignature(signingData);
+  const [copiedSignature, setCopiedSignature] = useState<string | null>(null);
+  const copied = copiedSignature === displaySignature;
   const resetTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
@@ -42,12 +44,14 @@ export function SigningConfirmation({
 
   const handleCopySignature = async () => {
     try {
-      await navigator.clipboard.writeText(toDisplaySignature(signingData));
-      setCopied(true);
+      await navigator.clipboard.writeText(displaySignature);
+      setCopiedSignature(displaySignature);
       if (resetTimeoutRef.current !== null) {
         clearTimeout(resetTimeoutRef.current);
       }
-      resetTimeoutRef.current = setTimeout(() => setCopied(false), 2000);
+      resetTimeoutRef.current = setTimeout(() => {
+        setCopiedSignature(current => (current === displaySignature ? null : current));
+      }, 2000);
     } catch (error) {
       console.error('Failed to copy signature to clipboard', error);
     }
