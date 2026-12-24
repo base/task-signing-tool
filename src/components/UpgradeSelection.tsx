@@ -1,7 +1,7 @@
 import { Upgrade } from '@/lib/types';
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
 import { MarkdownText } from './MarkdownText';
-import { Card } from './ui/Card';
+import { Card, CARD_ACTION_PROPS } from './ui/Card';
 import { Badge } from './ui/Badge';
 import { SectionHeader } from './ui/SectionHeader';
 
@@ -10,6 +10,7 @@ interface UpgradeSelectionProps {
 }
 
 export const UpgradeSelection: React.FC<UpgradeSelectionProps> = ({ onSelect }) => {
+  const listId = useId();
   const [upgradeOptions, setUpgradeOptions] = useState<Upgrade[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -83,6 +84,7 @@ export const UpgradeSelection: React.FC<UpgradeSelectionProps> = ({ onSelect }) 
         </div>
         <p className="mb-4 text-sm font-medium text-[var(--cds-text-primary)]">{error}</p>
         <button
+          type="button"
           onClick={fetchUpgrades}
           className="text-sm font-semibold text-[var(--cds-primary)] hover:underline focus:outline-none focus-visible:underline cursor-pointer"
         >
@@ -123,20 +125,19 @@ export const UpgradeSelection: React.FC<UpgradeSelectionProps> = ({ onSelect }) 
       <SectionHeader title="Select Task" description="Choose a task to validate and sign." />
 
       <div className="space-y-4">
-        {upgradeOptions.map(option => {
+        {upgradeOptions.map((option, index) => {
           const optionKey = `${option.network}-${option.id}`;
           const isExpanded = !!expandedCards[optionKey];
+          const itemId = `${listId}-${index}`;
+          const metaId = `${itemId}-meta`;
+          const statusId = `${itemId}-status`;
+          const descriptionId = `${itemId}-desc`;
 
           return (
-            <Card
-              key={optionKey}
-              interactive
-              onClick={() => onSelect(option)}
-              className="relative group"
-            >
+            <Card key={optionKey} interactive>
               <div className="flex items-start justify-between gap-6">
                 <div className="flex-1 min-w-0">
-                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 mb-2">
+                  <div id={metaId} className="flex flex-wrap items-center gap-x-3 gap-y-1.5 mb-2">
                     <Badge
                       variant="neutral"
                       size="sm"
@@ -158,12 +159,21 @@ export const UpgradeSelection: React.FC<UpgradeSelectionProps> = ({ onSelect }) 
                     </span>
                   </div>
 
-                  <h3 className="text-lg font-semibold text-[var(--cds-text-primary)] mb-2 truncate">
-                    {option.name}
+                  <h3 className="text-lg font-semibold text-[var(--cds-text-primary)] mb-2">
+                    <button
+                      type="button"
+                      {...CARD_ACTION_PROPS}
+                      aria-describedby={`${metaId} ${statusId}`}
+                      onClick={() => onSelect(option)}
+                      className="block w-full text-left cursor-pointer focus:outline-none after:absolute after:inset-0"
+                    >
+                      <span className="block truncate">{option.name}</span>
+                    </button>
                   </h3>
 
                   <div
-                    className={`text-sm text-[var(--cds-text-secondary)] ${
+                    id={descriptionId}
+                    className={`text-sm text-[var(--cds-text-secondary)] [&_a]:relative [&_a]:z-10 ${
                       !isExpanded ? 'line-clamp-2' : ''
                     }`}
                   >
@@ -172,18 +182,20 @@ export const UpgradeSelection: React.FC<UpgradeSelectionProps> = ({ onSelect }) 
 
                   {option.description.length > 150 && (
                     <button
-                      onClick={e => {
-                        e.stopPropagation();
+                      type="button"
+                      aria-expanded={isExpanded}
+                      aria-controls={descriptionId}
+                      onClick={() => {
                         setExpandedCards(prev => ({ ...prev, [optionKey]: !isExpanded }));
                       }}
-                      className="mt-2 text-xs font-medium text-[var(--cds-primary)] hover:text-[var(--cds-primary-hover)] focus:outline-none focus-visible:underline cursor-pointer"
+                      className="relative z-10 mt-2 text-xs font-medium text-[var(--cds-primary)] hover:text-[var(--cds-primary-hover)] focus:outline-none focus-visible:underline cursor-pointer"
                     >
                       {isExpanded ? 'Show less' : 'Show more'}
                     </button>
                   )}
                 </div>
 
-                <div className="flex flex-col items-end gap-3 shrink-0">
+                <div id={statusId} className="flex flex-col items-end gap-3 shrink-0">
                   <Badge variant="warning">{option.status}</Badge>
                 </div>
               </div>

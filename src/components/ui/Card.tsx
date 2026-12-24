@@ -1,10 +1,24 @@
 import React from 'react';
 
-interface CardProps extends React.HTMLAttributes<HTMLDivElement> {
+/** Spread onto the primary native control inside an `interactive` Card so Card renders its `:focus-visible` ring. */
+export const CARD_ACTION_PROPS = { 'data-card-action': '' } as const;
+
+type CardBaseProps = Omit<React.HTMLAttributes<HTMLDivElement>, 'onClick'> & {
   padding?: 'sm' | 'md' | 'lg';
-  interactive?: boolean;
   selected?: boolean;
-}
+};
+
+type CardProps = CardBaseProps &
+  (
+    | {
+        interactive: true;
+        onClick?: never;
+      }
+    | {
+        interactive?: false;
+        onClick?: React.MouseEventHandler<HTMLDivElement>;
+      }
+  );
 
 export const Card = ({
   children,
@@ -18,7 +32,7 @@ export const Card = ({
     'bg-[var(--cds-surface)] border rounded-2xl transition-all duration-200 overflow-hidden';
 
   const interactiveStyles = interactive
-    ? 'cursor-pointer hover:shadow-md hover:border-[var(--cds-text-secondary)] hover:-translate-y-0.5'
+    ? 'relative cursor-pointer hover:shadow-md hover:border-[var(--cds-text-secondary)] hover:-translate-y-0.5 has-[[data-card-action]:focus-visible]:ring-2 has-[[data-card-action]:focus-visible]:ring-[var(--cds-primary)] has-[[data-card-action]:focus-visible]:ring-offset-2'
     : 'shadow-sm';
 
   const selectedStyles = selected

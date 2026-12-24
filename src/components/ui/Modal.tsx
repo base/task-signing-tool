@@ -1,54 +1,95 @@
-import React, { useEffect, useState } from 'react';
-import { createPortal } from 'react-dom';
+import React, { useEffect, useRef } from 'react';
 import { X } from 'lucide-react';
 import { Card } from './Card';
 
-interface ModalProps {
+type ModalAccessibleName =
+  | { 'aria-label': string; 'aria-labelledby'?: never }
+  | { 'aria-labelledby': string; 'aria-label'?: never };
+
+type ModalProps = ModalAccessibleName & {
   isOpen: boolean;
   onClose: () => void;
   children: React.ReactNode;
-}
+};
 
-export const Modal = ({ isOpen, onClose, children }: ModalProps) => {
-  const [mounted, setMounted] = useState(false);
+export const Modal = ({
+  isOpen,
+  onClose,
+  children,
+  'aria-label': ariaLabel,
+  'aria-labelledby': ariaLabelledBy,
+}: ModalProps) => {
+  const dialogRef = useRef<HTMLDialogElement>(null);
+  const pointerDownOnBackdropRef = useRef(false);
 
   useEffect(() => {
-    setMounted(true);
-  }, []);
+    const dialog = dialogRef.current;
+    if (!dialog || !isOpen) return;
 
-  useEffect(() => {
-    if (isOpen) {
-      document.body.style.overflow = 'hidden';
-    } else {
-      document.body.style.overflow = 'unset';
+    const previouslyFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+
+    if (!dialog.open) {
+      dialog.showModal();
     }
+
     return () => {
-      document.body.style.overflow = 'unset';
+      if (dialog.open) {
+        dialog.close();
+      }
+      document.body.style.overflow = previousOverflow;
+      if (previouslyFocused && previouslyFocused.isConnected) {
+        previouslyFocused.focus();
+      }
     };
   }, [isOpen]);
 
-  if (!isOpen || !mounted) return null;
-
-  return createPortal(
-    <div className="fixed inset-0 z-[100] flex items-center justify-center p-4 animate-fade-in">
-      <div
-        className="absolute inset-0 bg-black/50 backdrop-blur-sm transition-opacity"
-        onClick={onClose}
-      />
-      <Card
-        className="relative w-full max-w-lg max-h-[90vh] overflow-y-auto shadow-xl z-10 bg-white"
-        padding="lg"
-      >
-        <button
-          onClick={onClose}
-          className="absolute top-4 right-4 text-[var(--cds-text-secondary)] hover:text-[var(--cds-text-primary)] transition-colors"
+  return (
+    <dialog
+      ref={dialogRef}
+      aria-label={ariaLabel}
+      aria-labelledby={ariaLabelledBy}
+      onCancel={event => {
+        event.preventDefault();
+        onClose();
+      }}
+      onClose={event => {
+        if (isOpen && !event.currentTarget.open) {
+          onClose();
+        }
+      }}
+      onPointerDown={event => {
+        pointerDownOnBackdropRef.current = event.target === event.currentTarget;
+      }}
+      onClick={event => {
+        const shouldClose =
+          pointerDownOnBackdropRef.current && event.target === event.currentTarget;
+        pointerDownOnBackdropRef.current = false;
+        if (shouldClose) {
+          onClose();
+        }
+      }}
+      className="m-auto w-full max-w-lg max-h-[90vh] overflow-visible bg-transparent p-4 border-0 backdrop:bg-black/50 backdrop:backdrop-blur-sm"
+    >
+      {isOpen ? (
+        <Card
+          className="relative w-full max-h-[calc(90vh-2rem)] overflow-y-auto shadow-xl bg-white animate-fade-in"
+          padding="lg"
         >
-          <X size={24} />
-        </button>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close modal"
+            className="absolute top-4 right-4 text-[var(--cds-text-secondary)] hover:text-[var(--cds-text-primary)] transition-colors rounded-md focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--cds-primary)] cursor-pointer"
+          >
+            <X size={24} aria-hidden="true" />
+          </button>
 
-        {children}
-      </Card>
-    </div>,
-    document.body
+          {children}
+        </Card>
+      ) : null}
+    </dialog>
   );
 };

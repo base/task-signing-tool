@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react';
-import { Card } from './ui/Card';
+import { useEffect, useId, useState } from 'react';
+import { Card, CARD_ACTION_PROPS } from './ui/Card';
 import { Button } from './ui/Button';
 import { SectionHeader } from './ui/SectionHeader';
 
@@ -16,6 +16,7 @@ interface UserSelectionProps {
 
 export function UserSelection({ network, upgradeId, onSelect }: UserSelectionProps) {
   const [availableUsers, setAvailableUsers] = useState<ConfigOption[]>([]);
+  const profileGroupId = useId();
   const [selectedUser, setSelectedUser] = useState<ConfigOption | null>(null);
   const [loadingUsers, setLoadingUsers] = useState(false);
   const [error, setError] = useState<string>('');
@@ -93,51 +94,80 @@ export function UserSelection({ network, upgradeId, onSelect }: UserSelectionPro
               </p>
             </div>
           ) : (
-            availableUsers.map(option => {
-              const isSelected = selectedUser?.name === option.name;
+            <fieldset className="min-w-0 border-0 p-0 m-0">
+              <legend className="sr-only">Available signing profiles</legend>
+              <div className="flex flex-col gap-4">
+                {availableUsers.map((option, index) => {
+                  const isSelected = selectedUser?.name === option.name;
+                  const optionId = `${profileGroupId}-${index}`;
+                  const descriptionId = `${optionId}-desc`;
 
-              return (
-                <Card
-                  key={option.name}
-                  interactive
-                  selected={isSelected}
-                  onClick={() => setSelectedUser(option)}
-                  className="flex items-center justify-between"
-                >
-                  <div className="flex items-center gap-4">
-                    <div
-                      className={`h-10 w-10 rounded-full flex items-center justify-center font-bold transition-colors ${isSelected ? 'bg-[var(--cds-primary)] text-white' : 'bg-gray-100 text-[var(--cds-text-tertiary)]'}`}
+                  return (
+                    <Card
+                      key={option.name}
+                      interactive
+                      selected={isSelected}
+                      className="flex items-center justify-between"
                     >
-                      {option.displayName.charAt(0)}
-                    </div>
-                    <div>
-                      <h3
-                        className={`font-semibold transition-colors ${isSelected ? 'text-[var(--cds-primary)]' : 'text-[var(--cds-text-primary)]'}`}
-                      >
-                        {option.displayName}
-                      </h3>
-                      <p className="text-xs text-[var(--cds-text-secondary)] font-mono mt-0.5">
-                        {option.name}
-                      </p>
-                    </div>
-                  </div>
+                      <input
+                        id={optionId}
+                        type="radio"
+                        name={profileGroupId}
+                        value={option.name}
+                        {...CARD_ACTION_PROPS}
+                        aria-describedby={descriptionId}
+                        checked={isSelected}
+                        onChange={() => setSelectedUser(option)}
+                        className="sr-only"
+                      />
+                      <div className="flex items-center gap-4">
+                        <div
+                          aria-hidden="true"
+                          className={`h-10 w-10 rounded-full flex items-center justify-center font-bold transition-colors ${isSelected ? 'bg-[var(--cds-primary)] text-white' : 'bg-gray-100 text-[var(--cds-text-tertiary)]'}`}
+                        >
+                          {option.displayName.charAt(0)}
+                        </div>
+                        <div>
+                          <h3
+                            className={`font-semibold transition-colors ${isSelected ? 'text-[var(--cds-primary)]' : 'text-[var(--cds-text-primary)]'}`}
+                          >
+                            <label
+                              htmlFor={optionId}
+                              className="cursor-pointer after:absolute after:inset-0"
+                            >
+                              {option.displayName}
+                            </label>
+                          </h3>
+                          <p
+                            id={descriptionId}
+                            className="text-xs text-[var(--cds-text-secondary)] font-mono mt-0.5"
+                          >
+                            {option.name}
+                          </p>
+                        </div>
+                      </div>
 
-                  {isSelected && (
-                    <div className="h-6 w-6 rounded-full bg-[var(--cds-primary)] text-white flex items-center justify-center">
-                      <svg
-                        className="w-3.5 h-3.5"
-                        fill="none"
-                        viewBox="0 0 24 24"
-                        stroke="currentColor"
-                        strokeWidth={3}
-                      >
-                        <path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7" />
-                      </svg>
-                    </div>
-                  )}
-                </Card>
-              );
-            })
+                      {isSelected && (
+                        <div
+                          aria-hidden="true"
+                          className="h-6 w-6 rounded-full bg-[var(--cds-primary)] text-white flex items-center justify-center"
+                        >
+                          <svg
+                            className="w-3.5 h-3.5"
+                            fill="none"
+                            viewBox="0 0 24 24"
+                            stroke="currentColor"
+                            strokeWidth={3}
+                          >
+                            <path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7" />
+                          </svg>
+                        </div>
+                      )}
+                    </Card>
+                  );
+                })}
+              </div>
+            </fieldset>
           )}
         </div>
       </div>
