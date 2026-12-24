@@ -7,8 +7,10 @@ import { SimulationInProgressError } from '@/lib/state-diff';
 import { createAbortError } from '@/lib/abort';
 
 const mockValidateUpgrade = jest.fn<(opts: ValidationServiceOpts) => Promise<ValidationData>>();
+const actualValidationService = await import('@/lib/validation-service');
 
 jest.unstable_mockModule('@/lib/validation-service', () => ({
+  ...actualValidationService,
   validateUpgrade: mockValidateUpgrade,
 }));
 
@@ -56,6 +58,23 @@ describe('POST /api/validate', () => {
 
   it('maps SimulationInProgressError to 409 with its message', async () => {
     const err = new SimulationInProgressError();
+    mockValidateUpgrade.mockRejectedValue(err);
+
+    const res = await POST(
+      createRequest({
+        upgradeId: '2025-08-01-upgrade-qux',
+        network: 'mainnet',
+        userType: 'base-sc',
+      })
+    );
+
+    expect(res.status).toBe(409);
+    expect(await res.json()).toEqual({ error: err.message });
+    expect(console.error).not.toHaveBeenCalled();
+  });
+
+  it('maps ValidationInProgressError to 409 with its message', async () => {
+    const err = new actualValidationService.ValidationInProgressError();
     mockValidateUpgrade.mockRejectedValue(err);
 
     const res = await POST(
@@ -205,5 +224,22 @@ describe('POST /api/validate', () => {
     const body = await res.json();
     expect(body.message).toMatch(/unsupported network/i);
     expect(body.message).toContain('zeronet');
+  });
+
+  it('rejects removed sepolia-alpha network', async () => {
+    const res = await POST(
+      createRequest({
+        upgradeId: '2025-08-01-upgrade-qux',
+        network: 'sepolia-alpha',
+        userType: 'base-sc',
+      })
+    );
+
+    expect(res.status).toBe(400);
+    expect(mockValidateUpgrade).not.toHaveBeenCalled();
+    const body = await res.json();
+    expect(body.message).toBe(
+      'Unsupported network: sepolia-alpha. Supported networks are sepolia, mainnet, zeronet'
+    );
   });
 });

@@ -63,13 +63,13 @@ contract-deployments/             # your task repo root (example)
 
 Key requirements and notes:
 
-- **Networks**: Supported networks are listed in `src/lib/constants.ts` and currently include `mainnet`, `sepolia`, `sepolia-alpha`, and `zeronet`.
+- **Networks**: Supported networks are listed in `src/lib/constants.ts` and currently include `mainnet`, `sepolia`, and `zeronet`.
 - **Task folder naming**: Active task directories must match `YYYY-MM-DD-<slug>` (e.g. `2025-06-04-upgrade-foo`). Standby operations under `standby/evm/tasks/` use dateless lowercase kebab-case names (e.g. `delay-upgrade-activation`) and are listed only when `config/<network>/validations/` contains at least one regular `.json` validation profile.
 - **Validation configs**: For each task, place config files under `validations/` named by user type in kebab-case plus `.json`:
   - "Base SC" → `base-sc.json`
   - "Coinbase" → `coinbase.json`
   - "OP" → `op.json`
-- **Task origin signatures**: By default, tasks require three signature files stored per-network in `tasks/<task-name>/signatures/<network>/`: `creator-signature.json`, `base-facilitator-signature.json`, and `base-sc-facilitator-signature.json`. Signatures are stored separately from the config directory (which is what the tarball is signed over) so signing does not change the signed content. Use the `genTaskOriginSig.ts` script to generate these. Set `skipTaskOriginValidation: true` in the validation config to opt out.
+- **Task origin signatures**: By default, tasks require three signature files stored per-network in `tasks/<task-name>/signatures/<network>/`: `creator-signature.json`, `base-facilitator-signature.json`, and `base-sc-facilitator-signature.json`. Signatures are stored separately from the config directory (which is what the tarball is signed over) so signing does not change the signed content. Use the `genTaskOriginSig.ts` script to generate these. On testnets (`sepolia`, `zeronet`), set `skipTaskOriginValidation: true` in the validation config to opt out; mainnet tasks always require task origin signatures.
 - **Script execution**: The tool executes Foundry from `active/evm`. Ensure your Foundry project or script context is available under the per-network config directory (`tasks/<task-name>/config/<network>/`); the tool will run the `cmd` specified in your validation config. Temporary outputs like `temp-script-output.txt` will be written there.
 - **Optional README parsing**: If `tasks/<task-name>/config/<network>/README.md` exists, the tool may parse it to display status.
 
@@ -144,7 +144,7 @@ These files must be valid JSON and conform to the schema enforced by the app. Re
   - **after** (0x64 hex string)
   - **description** (string)
   - **allowDifference** (boolean)
-- **skipTaskOriginValidation** (boolean, optional): Set to `true` to opt out of task origin signature validation. If omitted or `false`, task origin validation is enabled and signatures are required.
+- **skipTaskOriginValidation** (boolean, optional, testnet only): Set to `true` to opt out of task origin signature validation on testnets (`sepolia`, `zeronet`). Rejected on `mainnet`, where task origin validation is mandatory. If omitted or `false`, task origin validation is enabled and signatures are required.
 - **taskOriginConfig** (object, optional but required if task origin validation is enabled):
   - **taskCreator** (object):
     - **commonName** (string): The email address of the task signer/creator (extracted from their certificate's Subject Alternative Name).
@@ -375,13 +375,13 @@ npx tsx scripts/genTaskOriginSig.ts verify \
 
 #### Opting out of task origin validation
 
-To disable task origin validation for a specific task, set `skipTaskOriginValidation: true` in the validation config file:
+To disable task origin validation for a testnet task (`sepolia` or `zeronet`), set `skipTaskOriginValidation: true` in the validation config file. This setting is rejected on `mainnet`, where task origin signatures are always required:
 
 ```json
 {
   "cmd": "forge script script/Upgrade.s.sol --sig 'run()' --sender 0xabc...",
   "ledgerId": 0,
-  "rpcUrl": "https://mainnet.example.com",
+  "rpcUrl": "https://sepolia.example.com",
   "skipTaskOriginValidation": true,
   "expectedDomainAndMessageHashes": { ... },
   "stateOverrides": [ ... ],

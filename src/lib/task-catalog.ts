@@ -93,8 +93,10 @@ export class TaskCatalogError extends Error {
   }
 }
 
+const VALID_ID_PATTERN = /^[a-zA-Z0-9_-]+$/;
+
 function assertValidId(id: string): void {
-  if (!/^[a-zA-Z0-9_-]+$/.test(id)) {
+  if (!VALID_ID_PATTERN.test(id)) {
     throw new TaskCatalogError('invalid-id', `Invalid Task id or network: ${id}`);
   }
 }
@@ -144,6 +146,7 @@ function isListingPathInsideRoot(root: string, filePath: string): boolean {
 
 function isValidProfileEntry(entry: fs.Dirent, validationsDir: string): boolean {
   if (!entry.name.endsWith('.json')) return false;
+  if (!VALID_ID_PATTERN.test(entry.name.slice(0, -5))) return false;
   if (entry.isFile()) return true;
   if (entry.isSymbolicLink() || entry.isDirectory()) return false;
   return isRegularFile(path.join(validationsDir, entry.name));
@@ -202,7 +205,7 @@ export function createTaskCatalog(root: string) {
         if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
           throw new TaskCatalogError(
             'not-found',
-            `Validations directory does not exist: ${validationsDir}`
+            `Validations directory does not exist: ${path.relative(root, validationsDir)}`
           );
         }
         throw error;
@@ -226,14 +229,18 @@ export function createTaskCatalog(root: string) {
       const { taskOriginDir } = taskDirs(root, taskId, network, lifecycle);
       const profilePath = path.join(taskOriginDir, 'validations', `${name}.json`);
       assertContainedPath(root, profilePath);
+      const relativeProfilePath = path.relative(root, profilePath);
       const stat = fs.lstatSync(profilePath, { throwIfNoEntry: false });
       if (!stat) {
-        throw new TaskCatalogError('not-found', `Validation profile not found: ${profilePath}`);
+        throw new TaskCatalogError(
+          'not-found',
+          `Validation profile not found: ${relativeProfilePath}`
+        );
       }
       if (!stat.isFile()) {
         throw new TaskCatalogError(
           'invalid-profile',
-          `Validation profile is not a regular file: ${profilePath}`
+          `Validation profile is not a regular file: ${relativeProfilePath}`
         );
       }
       let content: string;
@@ -241,7 +248,10 @@ export function createTaskCatalog(root: string) {
         content = fs.readFileSync(profilePath, 'utf-8');
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-          throw new TaskCatalogError('not-found', `Validation profile not found: ${profilePath}`);
+          throw new TaskCatalogError(
+            'not-found',
+            `Validation profile not found: ${relativeProfilePath}`
+          );
         }
         throw error;
       }
