@@ -181,12 +181,6 @@ export const ValidationResults: React.FC<ValidationResultsProps> = ({
     taskOriginDisabled,
   } = useValidationSummary(validationResult);
 
-  useEffect(() => {
-    if (validationResult) {
-      setCurrentIndex(0);
-    }
-  }, [validationResult]);
-
   const currentEntry: ValidationNavEntry | undefined = navList[currentIndex];
   const evaluation = currentEntry ? evaluateValidationEntry(currentEntry, itemsByStep) : null;
   const totalItems = navList.length;

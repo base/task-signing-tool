@@ -1,5 +1,5 @@
 import { Upgrade } from '@/lib/types';
-import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
+import React, { useEffect, useId, useState } from 'react';
 import { MarkdownText } from './MarkdownText';
 import { Card, CARD_ACTION_PROPS } from './ui/Card';
 import { Badge } from './ui/Badge';
@@ -9,51 +9,51 @@ interface UpgradeSelectionProps {
   onSelect: (upgrade: Upgrade) => void;
 }
 
+type UpgradesFetchState =
+  | { status: 'loading' }
+  | { status: 'ready'; upgrades: Upgrade[] }
+  | { status: 'error'; error: string };
+
 export const UpgradeSelection: React.FC<UpgradeSelectionProps> = ({ onSelect }) => {
   const listId = useId();
-  const [upgradeOptions, setUpgradeOptions] = useState<Upgrade[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [requestId, setRequestId] = useState(0);
+  const [fetchState, setFetchState] = useState<UpgradesFetchState>({ status: 'loading' });
   const [expandedCards, setExpandedCards] = useState<Record<string, boolean>>({});
-  const abortControllerRef = useRef<AbortController | null>(null);
-
-  const fetchUpgrades = useCallback(async () => {
-    abortControllerRef.current?.abort();
-    const controller = new AbortController();
-    abortControllerRef.current = controller;
-
-    setLoading(true);
-    setError(null);
-
-    try {
-      const response = await fetch(`/api/upgrades?readyToSign=true`, {
-        signal: controller.signal,
-      });
-
-      if (!response.ok) {
-        throw new Error(`API response not ok: ${response.status} ${response.statusText}`);
-      }
-
-      const upgrades: Upgrade[] = await response.json();
-      setUpgradeOptions(upgrades);
-    } catch (err) {
-      if ((err as Error)?.name === 'AbortError') return;
-      const message = err instanceof Error ? err.message : String(err);
-      setError(`Failed to load upgrades: ${message}`);
-      console.error('Error fetching upgrades:', err);
-    } finally {
-      if (!controller.signal.aborted) {
-        setLoading(false);
-      }
-    }
-  }, []);
 
   useEffect(() => {
-    fetchUpgrades();
-    return () => abortControllerRef.current?.abort();
-  }, [fetchUpgrades]);
+    const controller = new AbortController();
 
-  if (loading) {
+    const fetchUpgrades = async () => {
+      try {
+        const response = await fetch(`/api/upgrades?readyToSign=true`, {
+          signal: controller.signal,
+        });
+
+        if (!response.ok) {
+          throw new Error(`API response not ok: ${response.status} ${response.statusText}`);
+        }
+
+        const upgrades: Upgrade[] = await response.json();
+        if (controller.signal.aborted) return;
+
+        setFetchState({ status: 'ready', upgrades });
+      } catch (err) {
+        if (controller.signal.aborted) return;
+        const message = err instanceof Error ? err.message : String(err);
+        setFetchState({
+          status: 'error',
+          error: `Failed to load upgrades: ${message}`,
+        });
+        console.error('Error fetching upgrades:', err);
+      }
+    };
+
+    fetchUpgrades();
+
+    return () => controller.abort();
+  }, [requestId]);
+
+  if (fetchState.status === 'loading') {
     return (
       <div className="flex flex-col items-center justify-center p-12 text-center min-h-[400px]">
         <div className="inline-block h-8 w-8 animate-spin rounded-full border-2 border-[var(--cds-primary)] border-t-transparent" />
@@ -64,7 +64,7 @@ export const UpgradeSelection: React.FC<UpgradeSelectionProps> = ({ onSelect }) 
     );
   }
 
-  if (error) {
+  if (fetchState.status === 'error') {
     return (
       <div className="flex flex-col items-center justify-center p-12 text-center min-h-[400px]">
         <div className="mb-4 rounded-full bg-red-50 p-3">
@@ -82,10 +82,15 @@ export const UpgradeSelection: React.FC<UpgradeSelectionProps> = ({ onSelect }) 
             />
           </svg>
         </div>
-        <p className="mb-4 text-sm font-medium text-[var(--cds-text-primary)]">{error}</p>
+        <p className="mb-4 text-sm font-medium text-[var(--cds-text-primary)]">
+          {fetchState.error}
+        </p>
         <button
           type="button"
-          onClick={fetchUpgrades}
+          onClick={() => {
+            setFetchState({ status: 'loading' });
+            setRequestId(id => id + 1);
+          }}
           className="text-sm font-semibold text-[var(--cds-primary)] hover:underline focus:outline-none focus-visible:underline cursor-pointer"
         >
           Try again
@@ -93,6 +98,8 @@ export const UpgradeSelection: React.FC<UpgradeSelectionProps> = ({ onSelect }) 
       </div>
     );
   }
+
+  const upgradeOptions = fetchState.upgrades;
 
   if (upgradeOptions.length === 0) {
     return (

@@ -8,6 +8,10 @@ export interface ConfigOption {
   displayName: string;
 }
 
+type ProfilesFetchState =
+  | { status: 'ready'; query: string; users: ConfigOption[] }
+  | { status: 'error'; query: string; error: string };
+
 interface UserSelectionProps {
   network: string;
   upgradeId: string;
@@ -15,59 +19,61 @@ interface UserSelectionProps {
 }
 
 export function UserSelection({ network, upgradeId, onSelect }: UserSelectionProps) {
-  const [availableUsers, setAvailableUsers] = useState<ConfigOption[]>([]);
   const profileGroupId = useId();
-  const [selectedUser, setSelectedUser] = useState<ConfigOption | null>(null);
-  const [loadingUsers, setLoadingUsers] = useState(false);
-  const [error, setError] = useState<string>('');
+  const normalizedNetwork = network.toLowerCase();
+  const query =
+    normalizedNetwork && upgradeId
+      ? new URLSearchParams({ network: normalizedNetwork, upgradeId }).toString()
+      : null;
+
+  const [fetchState, setFetchState] = useState<ProfilesFetchState | null>(null);
+  const [selection, setSelection] = useState<{
+    fetchState: ProfilesFetchState;
+    user: ConfigOption;
+  } | null>(null);
+
+  const currentFetch = query !== null && fetchState?.query === query ? fetchState : null;
+  const loadingUsers = query !== null && currentFetch === null;
+  const availableUsers = currentFetch?.status === 'ready' ? currentFetch.users : [];
+  const error = currentFetch?.status === 'error' ? currentFetch.error : '';
+  const selectedUser =
+    currentFetch !== null && selection?.fetchState === currentFetch ? selection.user : null;
 
   useEffect(() => {
-    setAvailableUsers([]);
-    setSelectedUser(null);
-    setError('');
+    if (!query) return;
 
-    if (!network || !upgradeId) {
-      setLoadingUsers(false);
-      return;
-    }
-
-    let isActive = true;
-    setLoadingUsers(true);
+    const controller = new AbortController();
 
     const fetchAvailableUsers = async () => {
       try {
-        const response = await fetch(
-          `/api/upgrade-config?network=${network.toLowerCase()}&upgradeId=${upgradeId}`
-        );
+        const response = await fetch(`/api/upgrade-config?${query}`, {
+          signal: controller.signal,
+        });
         if (!response.ok) {
           const message = await response.text();
           throw new Error(message || response.statusText);
         }
         const { configOptions } = await response.json();
 
-        if (!isActive) return;
+        if (controller.signal.aborted) return;
 
-        setAvailableUsers(configOptions);
-        setError('');
+        setFetchState({ status: 'ready', query, users: configOptions });
       } catch (err) {
-        if (!isActive) return;
+        if (controller.signal.aborted) return;
         const message = err instanceof Error ? err.message : String(err);
         console.error('Failed to fetch upgrade config:', err);
-        setError(`Failed to fetch upgrade config: ${message}`);
-        setAvailableUsers([]);
-      } finally {
-        if (isActive) {
-          setLoadingUsers(false);
-        }
+        setFetchState({
+          status: 'error',
+          query,
+          error: `Failed to fetch upgrade config: ${message}`,
+        });
       }
     };
 
     fetchAvailableUsers();
 
-    return () => {
-      isActive = false;
-    };
-  }, [network, upgradeId]);
+    return () => controller.abort();
+  }, [query]);
 
   return (
     <div className="w-full animate-fade-in">
@@ -117,7 +123,11 @@ export function UserSelection({ network, upgradeId, onSelect }: UserSelectionPro
                         {...CARD_ACTION_PROPS}
                         aria-describedby={descriptionId}
                         checked={isSelected}
-                        onChange={() => setSelectedUser(option)}
+                        onChange={() => {
+                          if (currentFetch !== null) {
+                            setSelection({ fetchState: currentFetch, user: option });
+                          }
+                        }}
                         className="sr-only"
                       />
                       <div className="flex items-center gap-4">
