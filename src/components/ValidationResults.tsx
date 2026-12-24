@@ -152,8 +152,11 @@ export const ValidationResults: React.FC<ValidationResultsProps> = ({
   upgradeId,
   onProceedToLedgerSigning,
 }) => {
-  const [currentIndex, setCurrentIndex] = useState(0);
-  const [isResultModalOpen, setIsResultModalOpen] = useState(false);
+  const [reviewState, setReviewState] = useState<{
+    result: ValidationData | null;
+    index: number;
+    isModalOpen: boolean;
+  }>({ result: null, index: 0, isModalOpen: false });
   const resultModalTitleId = useId();
 
   const {
@@ -181,11 +184,9 @@ export const ValidationResults: React.FC<ValidationResultsProps> = ({
     taskOriginDisabled,
   } = useValidationSummary(validationResult);
 
-  useEffect(() => {
-    if (validationResult) {
-      setCurrentIndex(0);
-    }
-  }, [validationResult]);
+  const currentIndex = reviewState.result === validationResult ? reviewState.index : 0;
+  const isResultModalOpen =
+    reviewState.result === validationResult ? reviewState.isModalOpen : false;
 
   const currentEntry: ValidationNavEntry | undefined = navList[currentIndex];
   const evaluation = currentEntry ? evaluateValidationEntry(currentEntry, itemsByStep) : null;
@@ -248,12 +249,33 @@ export const ValidationResults: React.FC<ValidationResultsProps> = ({
   const descriptionContent = evaluation?.description;
   const showEntryDetails = !(taskOriginDisabled && currentEntry?.kind === 'taskOrigin');
 
+  const handlePrevious = () => {
+    setReviewState(prev => {
+      const baseIndex = prev.result === validationResult ? prev.index : 0;
+      return {
+        result: validationResult,
+        index: Math.max(0, baseIndex - 1),
+        isModalOpen: false,
+      };
+    });
+  };
+
   const handleNext = () => {
-    if (currentIndex === totalItems - 1) {
-      setIsResultModalOpen(true);
-    } else {
-      setCurrentIndex(prev => Math.min(totalItems - 1, prev + 1));
-    }
+    setReviewState(prev => {
+      const baseIndex = prev.result === validationResult ? prev.index : 0;
+      if (baseIndex >= totalItems - 1) {
+        return {
+          result: validationResult,
+          index: baseIndex,
+          isModalOpen: true,
+        };
+      }
+      return {
+        result: validationResult,
+        index: baseIndex + 1,
+        isModalOpen: false,
+      };
+    });
   };
 
   return (
@@ -289,7 +311,7 @@ export const ValidationResults: React.FC<ValidationResultsProps> = ({
       <Card className="bg-gray-50/50">
         <div className="flex items-center justify-between gap-4 mb-6">
           <Button
-            onClick={() => setCurrentIndex(prev => Math.max(0, prev - 1))}
+            onClick={handlePrevious}
             disabled={currentIndex === 0}
             variant="secondary"
             size="sm"
@@ -374,7 +396,11 @@ export const ValidationResults: React.FC<ValidationResultsProps> = ({
 
       <Modal
         isOpen={isResultModalOpen}
-        onClose={() => setIsResultModalOpen(false)}
+        onClose={() =>
+          setReviewState(prev =>
+            prev.result === validationResult ? { ...prev, isModalOpen: false } : prev
+          )
+        }
         aria-labelledby={resultModalTitleId}
       >
         <div className="flex flex-col items-center text-center p-4">

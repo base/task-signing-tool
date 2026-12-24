@@ -29,33 +29,43 @@ export function SigningConfirmation({
   signingData,
   onBackToSetup,
 }: SigningConfirmationProps) {
-  const [copied, setCopied] = useState(false);
+  const [copiedTarget, setCopiedTarget] = useState<SigningResult | null>(null);
   const resetTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copySessionRef = useRef(0);
+  const copied = copiedTarget === signingData;
+
+  useEffect(() => {
+    return () => {
+      copySessionRef.current += 1;
+    };
+  }, [signingData]);
 
   useEffect(() => {
     return () => {
       if (resetTimeoutRef.current !== null) {
         clearTimeout(resetTimeoutRef.current);
+        resetTimeoutRef.current = null;
       }
     };
   }, []);
 
-  useEffect(() => {
-    setCopied(false);
-    if (resetTimeoutRef.current !== null) {
-      clearTimeout(resetTimeoutRef.current);
-      resetTimeoutRef.current = null;
-    }
-  }, [signingData]);
-
   const handleCopySignature = async () => {
+    const target = signingData;
+    const session = copySessionRef.current;
     try {
-      await navigator.clipboard.writeText(toDisplaySignature(signingData));
-      setCopied(true);
+      await navigator.clipboard.writeText(toDisplaySignature(target));
+      if (copySessionRef.current !== session) return;
+      setCopiedTarget(target);
       if (resetTimeoutRef.current !== null) {
         clearTimeout(resetTimeoutRef.current);
       }
-      resetTimeoutRef.current = setTimeout(() => setCopied(false), 2000);
+      const timeoutId = setTimeout(() => {
+        setCopiedTarget(current => (current === target ? null : current));
+        if (resetTimeoutRef.current === timeoutId) {
+          resetTimeoutRef.current = null;
+        }
+      }, 2000);
+      resetTimeoutRef.current = timeoutId;
     } catch (error) {
       console.error('Failed to copy signature to clipboard', error);
     }
