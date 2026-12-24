@@ -159,7 +159,7 @@ export default function Home() {
 
         {currentStep === 'signing' && signingData && (
           <SigningConfirmation
-            key={`${signingData.data}:${signingData.signature}`}
+            key={`${signingData.data ?? ''}:${signingData.signature ?? ''}`}
             user={selectedUser}
             network={selectedNetwork || ''}
             selectedUpgrade={{

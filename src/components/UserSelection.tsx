@@ -28,17 +28,10 @@ export function UserSelection({ network, upgradeId, onSelect }: UserSelectionPro
       ? new URLSearchParams({ network: normalizedNetwork, upgradeId }).toString()
       : null;
 
-  const [prevQuery, setPrevQuery] = useState<string | null>(query);
   const [fetchState, setFetchState] = useState<ProfilesFetchState>(() =>
     query ? { status: 'loading' } : { status: 'idle' }
   );
   const [selectedUser, setSelectedUser] = useState<ConfigOption | null>(null);
-
-  if (prevQuery !== query) {
-    setPrevQuery(query);
-    setFetchState(query ? { status: 'loading' } : { status: 'idle' });
-    setSelectedUser(null);
-  }
 
   const loadingUsers = fetchState.status === 'loading';
   const availableUsers = fetchState.status === 'ready' ? fetchState.users : [];
