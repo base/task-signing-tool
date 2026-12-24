@@ -130,6 +130,7 @@ export default function Home() {
 
         {currentStep === 'user' && selectedNetwork && selectedUpgrade && (
           <UserSelection
+            key={`${selectedNetwork}/${selectedUpgrade.id}`}
             network={selectedNetwork}
             upgradeId={selectedUpgrade.id}
             onSelect={handleUserSelection}
@@ -138,6 +139,7 @@ export default function Home() {
 
         {currentStep === 'validation' && selectedUpgrade && (
           <ValidationResults
+            key={`${selectedNetwork ?? ''}/${selectedUpgrade.id}/${selectedUser?.name ?? ''}`}
             userType={selectedUser?.name || ''}
             network={selectedNetwork || ''}
             upgradeId={selectedUpgrade.id}
@@ -157,6 +159,7 @@ export default function Home() {
 
         {currentStep === 'signing' && signingData && (
           <SigningConfirmation
+            key={`${signingData.data}:${signingData.signature}`}
             user={selectedUser}
             network={selectedNetwork || ''}
             selectedUpgrade={{

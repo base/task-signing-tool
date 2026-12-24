@@ -9,18 +9,16 @@ interface UpgradeSelectionProps {
   onSelect: (upgrade: Upgrade) => void;
 }
 
+type UpgradesFetchState =
+  | { status: 'loading' }
+  | { status: 'ready'; upgrades: Upgrade[] }
+  | { status: 'error'; error: string };
+
 export const UpgradeSelection: React.FC<UpgradeSelectionProps> = ({ onSelect }) => {
   const listId = useId();
   const [requestId, setRequestId] = useState(0);
-  const [fetchState, setFetchState] = useState<{
-    upgrades: Upgrade[];
-    error: string | null;
-  } | null>(null);
+  const [fetchState, setFetchState] = useState<UpgradesFetchState>({ status: 'loading' });
   const [expandedCards, setExpandedCards] = useState<Record<string, boolean>>({});
-
-  const loading = fetchState === null;
-  const upgradeOptions = fetchState?.upgrades ?? [];
-  const error = fetchState?.error ?? null;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -38,12 +36,12 @@ export const UpgradeSelection: React.FC<UpgradeSelectionProps> = ({ onSelect }) 
         const upgrades: Upgrade[] = await response.json();
         if (controller.signal.aborted) return;
 
-        setFetchState({ upgrades, error: null });
+        setFetchState({ status: 'ready', upgrades });
       } catch (err) {
         if (controller.signal.aborted) return;
         const message = err instanceof Error ? err.message : String(err);
         setFetchState({
-          upgrades: [],
+          status: 'error',
           error: `Failed to load upgrades: ${message}`,
         });
         console.error('Error fetching upgrades:', err);
@@ -55,7 +53,7 @@ export const UpgradeSelection: React.FC<UpgradeSelectionProps> = ({ onSelect }) 
     return () => controller.abort();
   }, [requestId]);
 
-  if (loading) {
+  if (fetchState.status === 'loading') {
     return (
       <div className="flex flex-col items-center justify-center p-12 text-center min-h-[400px]">
         <div className="inline-block h-8 w-8 animate-spin rounded-full border-2 border-[var(--cds-primary)] border-t-transparent" />
@@ -66,7 +64,7 @@ export const UpgradeSelection: React.FC<UpgradeSelectionProps> = ({ onSelect }) 
     );
   }
 
-  if (error) {
+  if (fetchState.status === 'error') {
     return (
       <div className="flex flex-col items-center justify-center p-12 text-center min-h-[400px]">
         <div className="mb-4 rounded-full bg-red-50 p-3">
@@ -84,11 +82,13 @@ export const UpgradeSelection: React.FC<UpgradeSelectionProps> = ({ onSelect }) 
             />
           </svg>
         </div>
-        <p className="mb-4 text-sm font-medium text-[var(--cds-text-primary)]">{error}</p>
+        <p className="mb-4 text-sm font-medium text-[var(--cds-text-primary)]">
+          {fetchState.error}
+        </p>
         <button
           type="button"
           onClick={() => {
-            setFetchState(null);
+            setFetchState({ status: 'loading' });
             setRequestId(id => id + 1);
           }}
           className="text-sm font-semibold text-[var(--cds-primary)] hover:underline focus:outline-none focus-visible:underline cursor-pointer"
@@ -98,6 +98,8 @@ export const UpgradeSelection: React.FC<UpgradeSelectionProps> = ({ onSelect }) 
       </div>
     );
   }
+
+  const upgradeOptions = fetchState.upgrades;
 
   if (upgradeOptions.length === 0) {
     return (

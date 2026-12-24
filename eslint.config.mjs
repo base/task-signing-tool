@@ -78,7 +78,7 @@ const reactConfig = defineConfig([
   },
   {
     name: 'project/react-hooks-ts',
-    files: ['src/hooks/**/*.ts'],
+    files: ['src/**/*.ts'],
     plugins: {
       'react-hooks': reactHooksPlugin,
     },

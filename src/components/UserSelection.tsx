@@ -8,11 +8,11 @@ export interface ConfigOption {
   displayName: string;
 }
 
-interface UserFetchState {
-  key: string;
-  users: ConfigOption[];
-  error: string;
-}
+type ProfilesFetchState =
+  | { status: 'idle' }
+  | { status: 'loading' }
+  | { status: 'ready'; users: ConfigOption[] }
+  | { status: 'error'; error: string };
 
 interface UserSelectionProps {
   network: string;
@@ -23,36 +23,35 @@ interface UserSelectionProps {
 export function UserSelection({ network, upgradeId, onSelect }: UserSelectionProps) {
   const profileGroupId = useId();
   const normalizedNetwork = network.toLowerCase();
-  const requestKey =
-    normalizedNetwork && upgradeId ? JSON.stringify([normalizedNetwork, upgradeId]) : null;
-  const [fetchState, setFetchState] = useState<UserFetchState | null>(null);
-  const [selection, setSelection] = useState<{
-    fetchState: UserFetchState;
-    userName: string;
-  } | null>(null);
-
-  const currentFetchState =
-    requestKey !== null && fetchState?.key === requestKey ? fetchState : null;
-  const loadingUsers = requestKey !== null && currentFetchState === null;
-  const availableUsers = currentFetchState?.users ?? [];
-  const error = currentFetchState?.error ?? '';
-  const selectedUser =
-    currentFetchState !== null && selection?.fetchState === currentFetchState
-      ? (availableUsers.find(option => option.name === selection.userName) ?? null)
+  const query =
+    normalizedNetwork && upgradeId
+      ? new URLSearchParams({ network: normalizedNetwork, upgradeId }).toString()
       : null;
 
+  const [prevQuery, setPrevQuery] = useState<string | null>(query);
+  const [fetchState, setFetchState] = useState<ProfilesFetchState>(() =>
+    query ? { status: 'loading' } : { status: 'idle' }
+  );
+  const [selectedUser, setSelectedUser] = useState<ConfigOption | null>(null);
+
+  if (prevQuery !== query) {
+    setPrevQuery(query);
+    setFetchState(query ? { status: 'loading' } : { status: 'idle' });
+    setSelectedUser(null);
+  }
+
+  const loadingUsers = fetchState.status === 'loading';
+  const availableUsers = fetchState.status === 'ready' ? fetchState.users : [];
+  const error = fetchState.status === 'error' ? fetchState.error : '';
+
   useEffect(() => {
-    if (!requestKey) return;
+    if (!query) return;
 
     const controller = new AbortController();
 
     const fetchAvailableUsers = async () => {
       try {
-        const params = new URLSearchParams({
-          network: normalizedNetwork,
-          upgradeId,
-        });
-        const response = await fetch(`/api/upgrade-config?${params.toString()}`, {
+        const response = await fetch(`/api/upgrade-config?${query}`, {
           signal: controller.signal,
         });
         if (!response.ok) {
@@ -63,18 +62,13 @@ export function UserSelection({ network, upgradeId, onSelect }: UserSelectionPro
 
         if (controller.signal.aborted) return;
 
-        setFetchState({
-          key: requestKey,
-          users: configOptions,
-          error: '',
-        });
+        setFetchState({ status: 'ready', users: configOptions });
       } catch (err) {
         if (controller.signal.aborted) return;
         const message = err instanceof Error ? err.message : String(err);
         console.error('Failed to fetch upgrade config:', err);
         setFetchState({
-          key: requestKey,
-          users: [],
+          status: 'error',
           error: `Failed to fetch upgrade config: ${message}`,
         });
       }
@@ -83,7 +77,7 @@ export function UserSelection({ network, upgradeId, onSelect }: UserSelectionPro
     fetchAvailableUsers();
 
     return () => controller.abort();
-  }, [normalizedNetwork, upgradeId, requestKey]);
+  }, [query]);
 
   return (
     <div className="w-full animate-fade-in">
@@ -133,11 +127,7 @@ export function UserSelection({ network, upgradeId, onSelect }: UserSelectionPro
                         {...CARD_ACTION_PROPS}
                         aria-describedby={descriptionId}
                         checked={isSelected}
-                        onChange={() => {
-                          if (currentFetchState) {
-                            setSelection({ fetchState: currentFetchState, userName: option.name });
-                          }
-                        }}
+                        onChange={() => setSelectedUser(option)}
                         className="sr-only"
                       />
                       <div className="flex items-center gap-4">
